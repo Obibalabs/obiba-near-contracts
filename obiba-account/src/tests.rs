@@ -509,6 +509,7 @@ fn invoice(id: u8, amount: u128, ts: u64) -> SignedInvoice {
             fee_bps: 50,
             expires_at_ns: U64(ts + HOUR_NS),
             reference: None,
+            payer: None,
         },
         signature: Base64VecU8(vec![0u8; 64]),
     }
@@ -533,6 +534,30 @@ fn pay_invoice_partial_refund_releases_unused() {
     let rec = c.get_op(format!("{:032x}", 1)).unwrap();
     assert_eq!(rec.status, OpStatus::Failed);
     assert_eq!(spent(&c), 0);
+}
+
+#[test]
+#[should_panic(expected = "ERR_INVOICE_PAYER")]
+fn account_rejects_invoice_for_another_payer_before_sending_funds() {
+    let mut c = setup();
+    set(me(), T0);
+    let mut inv = invoice(21, 20_000_000, T0);
+    inv.invoice.payer = Some("other.obiba.near".parse().unwrap());
+    track(c.pay_invoice(pay_op(21, &inv, T0), inv, None));
+}
+
+#[test]
+fn account_forwards_the_restricted_invoice_payer() {
+    let mut c = setup();
+    set(me(), T0);
+    let mut inv = invoice(22, 20_000_000, T0);
+    inv.invoice.payer = Some(me());
+    track(c.pay_invoice(pay_op(22, &inv, T0), inv, None));
+    let transfers = calls("ft_transfer_call");
+    assert_eq!(transfers.len(), 1);
+    let args: serde_json::Value = serde_json::from_slice(&transfers[0].1).unwrap();
+    let signed: serde_json::Value = serde_json::from_str(args["msg"].as_str().unwrap()).unwrap();
+    assert_eq!(signed["invoice"]["payer"], me().as_str());
 }
 
 #[test]
@@ -1010,7 +1035,8 @@ fn policy_view_json_matches_the_serde_layout() {
     assert_eq!(v["last_freeze_start_ns"], "0");
     assert!(v["recovery"].is_null());
     assert!(v["guardian_change"].is_null());
-    assert_eq!(v.as_object().unwrap().len(), 15);
+    assert_eq!(v["invoice_payer_binding"], true);
+    assert_eq!(v.as_object().unwrap().len(), 16);
 }
 
 #[test]

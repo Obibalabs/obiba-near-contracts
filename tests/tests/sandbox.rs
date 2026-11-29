@@ -376,6 +376,7 @@ fn signed_invoice(e: &Env, id: u32, amount: u128, now: u64, key: &SigningKey) ->
         fee_bps: FEE_BPS,
         expires_at_ns: U64(now + 3_600_000_000_000),
         reference: Some("table-4".into()),
+        payer: None,
     };
     let digest = Sha256::digest(invoice_preimage("sandbox", &sdk_id(e.pay.id()), &invoice));
     json!({"invoice": invj(&invoice), "signature": b64(&key.sign(&digest).to_bytes())})
@@ -470,6 +471,7 @@ async fn failed_merchant_forward_is_owed_and_retryable() -> anyhow::Result<()> {
         fee_bps: FEE_BPS,
         expires_at_ns: U64(now + 3_600_000_000_000),
         reference: None,
+        payer: None,
     };
     let digest = Sha256::digest(invoice_preimage("sandbox", &sdk_id(e.pay.id()), &invoice));
     let inv = json!({"invoice": invj(&invoice), "signature": b64(&e.invoice_key.sign(&digest).to_bytes())});

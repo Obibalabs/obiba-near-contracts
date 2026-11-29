@@ -84,6 +84,7 @@ fn invoice(id: u8, amount: u128) -> Invoice {
         fee_bps: FEE_BPS,
         expires_at_ns: U64(T0 + HOUR_NS),
         reference: Some("order-1".into()),
+        payer: None,
     }
 }
 
@@ -190,6 +191,40 @@ fn fee_mismatch_is_refunded() {
     inv.fee_bps = 0;
     assert_eq!(pay(&mut c, AMOUNT, signed(inv)), AMOUNT);
     assert!(rejected_reason().contains("fee_mismatch"));
+}
+
+#[test]
+fn restricted_invoice_refunds_the_wrong_payer_without_consuming_it() {
+    let mut c = setup();
+    let mut inv = invoice(17, AMOUNT);
+    inv.payer = Some(payer());
+    let msg = signed(inv);
+    set(usdc(), T0 + 1);
+    let other: AccountId = "other.obiba.near".parse().unwrap();
+    match c.ft_on_transfer(other, U128(AMOUNT), msg.clone()) {
+        PromiseOrValue::Value(v) => assert_eq!(v.0, AMOUNT),
+        _ => panic!("unexpected promise"),
+    }
+    assert!(rejected_reason().contains("payer_mismatch"));
+    assert!(c.get_paid(format!("{:032x}", 17)).is_none());
+    assert_eq!(c.get_accrued_fees(usdc()).0, 0);
+    assert_eq!(pay(&mut c, AMOUNT, msg), 0);
+    assert_eq!(c.get_paid(format!("{:032x}", 17)).unwrap().payer, payer());
+}
+
+#[test]
+fn restricted_invoice_payer_cannot_be_changed_or_removed() {
+    let mut c = setup();
+    let mut inv = invoice(18, AMOUNT);
+    inv.payer = Some("other.obiba.near".parse().unwrap());
+    let msg = signed(inv);
+    assert_eq!(pay(&mut c, AMOUNT, msg.replace("other.obiba.near", payer().as_str())), AMOUNT);
+    assert!(rejected_reason().contains("signature_invalid"));
+    let mut stripped = SignedInvoice::parse(msg.as_bytes()).unwrap();
+    stripped.invoice.payer = None;
+    assert_eq!(pay(&mut c, AMOUNT, stripped.to_json()), AMOUNT);
+    assert!(rejected_reason().contains("signature_invalid"));
+    assert!(c.get_paid(format!("{:032x}", 18)).is_none());
 }
 
 #[test]
@@ -472,7 +507,8 @@ fn config_view_matches_the_serde_layout() {
     assert_eq!(v["pending_fee"]["effective_at_ns"], (T0 + OWNER_DELAY_NS).to_string());
     assert_eq!(v["treasury"], "treasury.obiba.near");
     assert_eq!(v["paused"], false);
-    assert_eq!(v.as_object().unwrap().len(), 12);
+    assert_eq!(v["invoice_payer_binding"], true);
+    assert_eq!(v.as_object().unwrap().len(), 13);
     assert!(json.starts_with("{\"tokens\":"));
 }
 

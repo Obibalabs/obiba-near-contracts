@@ -128,6 +128,7 @@ impl ConfigView {
         pending_json(&mut w, "pending_treasury", &self.pending_treasury, |w, v| {
             w.str(v.as_str());
         });
+        w.key("invoice_payer_binding").bool(true);
         w.key("paused").bool(self.paused).raw("}");
         w.into_string()
     }
@@ -507,7 +508,7 @@ impl ObibaPay {
     pub fn ft_on_transfer(&mut self, sender_id: AccountId, amount: U128, msg: String) -> PromiseOrValue<U128> {
         let token = rt::predecessor();
         require(rt::has(&token_key(&token)), "ERR_TOKEN_NOT_ACCEPTED");
-        match self.check_invoice(&token, &amount, &msg) {
+        match self.check_invoice(&token, &sender_id, &amount, &msg) {
             Err(reason) => {
                 emit("invoice_rejected", &event_obj(|w| {
                     w.account("payer", &sender_id).u128("amount", amount.0).key("reason").str(reason);
@@ -551,7 +552,7 @@ impl ObibaPay {
         require(rt::predecessor() == self.owner, "ERR_NOT_OWNER");
     }
 
-    fn check_invoice(&self, token: &AccountId, amount: &U128, msg: &str) -> Result<SignedInvoice, &'static str> {
+    fn check_invoice(&self, token: &AccountId, payer: &AccountId, amount: &U128, msg: &str) -> Result<SignedInvoice, &'static str> {
         if self.paused {
             return Err("paused");
         }
@@ -560,6 +561,9 @@ impl ObibaPay {
         }
         let signed = SignedInvoice::parse(msg.as_bytes()).map_err(|_| "msg_invalid")?;
         let invoice = &signed.invoice;
+        if invoice.payer.as_ref().is_some_and(|allowed| allowed != payer) {
+            return Err("payer_mismatch");
+        }
         if !is_hex_id(&invoice.invoice_id) {
             return Err("invoice_id_invalid");
         }

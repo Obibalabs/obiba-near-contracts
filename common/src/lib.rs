@@ -209,11 +209,13 @@ pub struct Invoice {
     pub fee_bps: u16,
     pub expires_at_ns: U64,
     pub reference: Option<String>,
+    pub payer: Option<AccountId>,
 }
 
 impl Invoice {
     pub fn read(r: &mut Reader) -> R<Self> {
         let (mut id, mut merchant, mut token, mut amount, mut fee, mut expires, mut reference) = (None, None, None, None, None, None, None);
+        let mut payer = None;
         r.object(|r, k| match k {
             "invoice_id" => set(&mut id, r.string()),
             "merchant" => set(&mut merchant, r.account()),
@@ -222,6 +224,7 @@ impl Invoice {
             "fee_bps" => set(&mut fee, r.uint(u16::MAX as u128).map(|v| v as u16)),
             "expires_at_ns" => set(&mut expires, r.u64_str()),
             "reference" => set_opt(&mut reference, r.opt(|r| r.string())),
+            "payer" => set_opt(&mut payer, r.opt(|r| r.account())),
             _ => Ok(false),
         })?;
         Ok(Invoice {
@@ -232,6 +235,7 @@ impl Invoice {
             fee_bps: fee.ok_or(())?,
             expires_at_ns: expires.ok_or(())?,
             reference: reference.flatten(),
+            payer: payer.flatten(),
         })
     }
 
@@ -244,6 +248,9 @@ impl Invoice {
             Some(s) => w.str(s),
             None => w.null(),
         };
+        if let Some(payer) = &self.payer {
+            w.account("payer", payer);
+        }
         w.raw("}");
     }
 }
@@ -252,6 +259,9 @@ impl Borsh for Invoice {
     fn encode(&self, w: &mut BorshWriter) {
         w.str(&self.invoice_id).str(self.merchant.as_str()).str(self.token.as_str());
         w.u128(self.amount.0).u16(self.fee_bps).u64(self.expires_at_ns.0).opt_str(self.reference.as_deref());
+        if let Some(payer) = &self.payer {
+            w.str(payer.as_str());
+        }
     }
 }
 
@@ -300,7 +310,7 @@ pub fn guardian_preimage<T: Borsh>(network_id: &str, account: &AccountId, purpos
 
 pub fn invoice_preimage(network_id: &str, pay_contract: &AccountId, invoice: &Invoice) -> Vec<u8> {
     let mut w = BorshWriter::new();
-    w.str(INVOICE_TAG).str(network_id).str(pay_contract.as_str());
+    w.str(if invoice.payer.is_some() { "obiba-invoice/v2" } else { INVOICE_TAG }).str(network_id).str(pay_contract.as_str());
     invoice.encode(&mut w);
     w.0
 }
@@ -587,6 +597,7 @@ mod tests {
                 fee_bps: 50,
                 expires_at_ns: U64(1_800_003_600_000_000_000),
                 reference: Some("table \"4\"".into()),
+                payer: None,
             },
             signature: Base64VecU8(vec![1, 2, 3, 250]),
         };
@@ -608,6 +619,25 @@ mod tests {
         none.invoice.reference = None;
         assert!(none.to_json().contains("\"reference\":null"));
         assert_eq!(SignedInvoice::parse(none.to_json().as_bytes()).unwrap(), none);
+    }
+
+    #[test]
+    fn restricted_invoice_preimage_matches_backend_and_round_trips() {
+        use sha2::{Digest, Sha256};
+        let invoice = Invoice {
+            invoice_id: "aa11bb22cc33dd44ee55ff6600778899".into(),
+            merchant: "cafe.obiba.near".parse().unwrap(),
+            token: "usdc.near".parse().unwrap(),
+            amount: U128(12_345_678), fee_bps: 50,
+            expires_at_ns: U64(1_800_003_600_000_000_000),
+            reference: Some("table-4".into()),
+            payer: Some("ama.obiba.near".parse().unwrap()),
+        };
+        let pay = "pay.obiba.near".parse().unwrap();
+        let digest = Sha256::digest(invoice_preimage("mainnet", &pay, &invoice));
+        assert_eq!(hex::encode(digest), "bd384685643db2db553cbb00ac6fc0353bb84c231fbb10a3bb1d157c6502b376");
+        let signed = SignedInvoice { invoice, signature: Base64VecU8(vec![1, 2, 3]) };
+        assert_eq!(SignedInvoice::parse(signed.to_json().as_bytes()).unwrap(), signed);
     }
 }
 
@@ -681,6 +711,7 @@ mod vectors {
             fee_bps: 50,
             expires_at_ns: U64(1_800_003_600_000_000_000),
             reference: Some("table-4".into()),
+            payer: None,
         };
         let key_payload = KeyPayload { public_key: pk(), guardian_nonce: U64(3) };
         let limit = LimitPayload { new_limit: U128(200_000_000), guardian_nonce: U64(1) };

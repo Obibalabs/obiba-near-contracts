@@ -2,7 +2,7 @@
 
 <p align="center"><b>A bank account on NEAR that no bank controls.</b></p>
 
-<p align="center">Self-custodial stablecoin accounts with the safety of a bank: daily limits, a guardian co-signer, 48-hour recovery and signed-invoice payments.<br/>Enforced by the contract. Not by us.</p>
+<p align="center">Self-custodial stablecoin accounts with the safety of a bank: daily limits, a guardian co-signer, 24-hour recovery and signed-invoice payments.<br/>Enforced by the contract. Not by us.</p>
 
 <p align="center"><a href="#live-on-testnet">Live on testnet</a> · <a href="#how-it-works">How it works</a> · <a href="#run-it">Run it</a></p>
 
@@ -31,7 +31,7 @@ flowchart LR
 | **Your device holds the only key**   | No full-access key exists. The device key can call one contract: the user's own account.                                  |
 | **Spend freely, up to your limit**   | A rolling 24-hour limit, counted in dollars across every stablecoin.                                                      |
 | **Big payments need two signatures** | Above the limit, the guardian must sign that exact payment. On its own, the guardian can't move a cent.                   |
-| **Lose your device, not your money** | Recovery to a new device takes 48 hours, and any existing device can stop it.                                             |
+| **Lose your device, not your money** | Recovery to a new device takes 24 hours, and any existing device can stop it.                                             |
 | **Invoices that can't be gamed**     | `obiba-pay` settles only an exact match to an Obiba-signed invoice. Anything else bounces back in the same transaction. |
 | **Every stablecoin, one limit**      | USDC today. New tokens go live without a redeploy.                                                                        |
 
@@ -100,7 +100,7 @@ sequenceDiagram
 | Payment expiry  | At most 1 h ahead                                                                        |
 | Replay          | Every op has a unique 128-bit `op_id`                                                  |
 | Devices         | Up to 5                                                                                  |
-| Recovery        | 48 h timelock, any device can cancel                                                     |
+| Recovery        | 24 h timelock, any device can cancel                                                     |
 | Freeze          | Up to 72 h, once per 7 days; lowering limits and removing access still work              |
 | Guardian change | Immediate with the current guardian, or 7 days from the device alone (guardian can veto) |
 | Tokens          | Up to 16; decimals fixed once registered; unregistered tokens need the guardian          |
@@ -259,7 +259,7 @@ The sandbox tests cover: only the device's key exists after provisioning, the de
 
 - Only the device starts a payment; the guardian alone can't.
 - The device alone is capped by the daily limit, and raises wait 24 h.
-- Recovery takes 48 h and any device can cancel it.
+- Recovery takes 24 h and any device can cancel it.
 - Payments must match their invoice exactly or are refunded.
 - Fee, invoice key, treasury and token changes are public and wait 24 h; the fee is capped at 1%.
 - Every signature is single-use and bound to its account and network.

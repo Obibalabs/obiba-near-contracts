@@ -19,7 +19,7 @@ pub const GAS_OP_CALLBACK: u64 = 15 * TGAS;
 pub const GAS_KEYS_CALLBACK: u64 = 10 * TGAS;
 pub const MAX_OP_TTL_NS: u64 = HOUR_NS;
 pub const RAISE_DELAY_NS: u64 = 24 * HOUR_NS;
-pub const RECOVERY_DELAY_NS: u64 = 48 * HOUR_NS;
+pub const RECOVERY_DELAY_NS: u64 = 24 * HOUR_NS;
 pub const MAX_FREEZE_NS: u64 = 72 * HOUR_NS;
 pub const FREEZE_COOLDOWN_NS: u64 = 7 * 24 * HOUR_NS;
 pub const GUARDIAN_CHANGE_DELAY_NS: u64 = 7 * 24 * HOUR_NS;
@@ -157,6 +157,7 @@ impl PolicyView {
             w.key("enabled").bool(t.enabled).raw("}");
         }
         w.raw("]").account("pay_contract", &self.pay_contract).key("network_id").str(&self.network_id);
+        w.key("invoice_payer_binding").bool(true);
         w.pk("guardian", &self.guardian).u128("guardian_nonce", self.guardian_nonce.0 as u128);
         w.key("devices").raw("[");
         for d in &self.devices {
@@ -310,6 +311,7 @@ impl ObibaAccount {
         require(self.enabled_token(&op.token).is_some(), "ERR_TOKEN_NOT_ENABLED");
         require(op.memo.as_deref() == Some(invoice.invoice.invoice_id.as_str()), "ERR_INVOICE_NOT_BOUND_TO_OP");
         require(invoice.invoice.expires_at_ns.0 > now(), "ERR_INVOICE_EXPIRED");
+        require(invoice.invoice.payer.as_ref().is_none_or(|payer| *payer == rt::current_account()), "ERR_INVOICE_PAYER");
         let msg = invoice.to_json();
         require(msg.len() <= MAX_INVOICE_MSG_LEN, "ERR_INVOICE_TOO_LONG");
         let callback = self.admit(&op, OpKind::PayInvoice, guardian_sig.as_ref());
