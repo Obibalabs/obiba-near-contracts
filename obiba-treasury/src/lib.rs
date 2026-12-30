@@ -1247,8 +1247,9 @@ pub extern "C-unwind" fn get_total() {
 pub extern "C-unwind" fn get_order() {
     let (business, id) = business_and("order_id", read_hex);
     let o = load_order(&business, &id);
+    let digest = load().order_digest(&business, &o.order);
     rt::ret(object(|w| {
-        w.key("state").str(match o.state {
+        w.key("digest").str(&hex_encode(&digest)).key("state").str(match o.state {
             OrderState::Active => "active",
             OrderState::Paused => "paused",
             OrderState::Cancelled => "cancelled",
