@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["common", "obiba-account", "obiba-pay", "mock-ft", "tests"]
+members = ["common", "obiba-account", "obiba-pay", "obiba-governance", "obiba-treasury", "mock-ft", "tests"]
 
 [workspace.dependencies]
 near-sdk = { version = "=5.29.1", default-features = false }

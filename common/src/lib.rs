@@ -4,9 +4,13 @@ extern crate alloc;
 extern crate near_sdk as _;
 
 pub mod codec;
+pub mod entry;
 pub mod json;
+pub mod quorum;
 pub mod rt;
 mod types;
+pub mod upgrade;
+pub mod webauthn;
 
 pub use types::*;
 
@@ -39,6 +43,7 @@ pub fn borsh_bytes<T: Borsh>(value: &T) -> Vec<u8> {
 pub enum OpKind {
     Transfer,
     PayInvoice,
+    Deposit,
 }
 
 impl OpKind {
@@ -46,12 +51,14 @@ impl OpKind {
         match self {
             OpKind::Transfer => "Transfer",
             OpKind::PayInvoice => "PayInvoice",
+            OpKind::Deposit => "Deposit",
         }
     }
     pub fn from_u8(v: u8) -> Option<Self> {
         match v {
             0 => Some(OpKind::Transfer),
             1 => Some(OpKind::PayInvoice),
+            2 => Some(OpKind::Deposit),
             _ => None,
         }
     }
@@ -59,6 +66,7 @@ impl OpKind {
         match r.string()?.as_str() {
             "Transfer" => Ok(OpKind::Transfer),
             "PayInvoice" => Ok(OpKind::PayInvoice),
+            "Deposit" => Ok(OpKind::Deposit),
             _ => Err(()),
         }
     }
@@ -333,10 +341,16 @@ pub fn usd_units(amount: u128, decimals: u8) -> Option<u128> {
         return None;
     }
     if decimals <= USD_DECIMALS {
-        return amount.checked_mul(10u128.pow(u32::from(USD_DECIMALS - decimals)));
+        return (decimals..USD_DECIMALS).try_fold(amount, |v, _| v.checked_mul(10));
     }
-    let divisor = 10u128.pow(u32::from(decimals - USD_DECIMALS));
-    Some(amount / divisor + u128::from(amount % divisor != 0))
+    let mut value = amount;
+    let mut dust = false;
+    for _ in USD_DECIMALS..decimals {
+        let (quotient, rest) = codec::div10(value);
+        value = quotient;
+        dust |= rest != 0;
+    }
+    Some(value + dust as u128)
 }
 
 pub fn signature_bytes(signature: &Base64VecU8) -> Option<[u8; 64]> {

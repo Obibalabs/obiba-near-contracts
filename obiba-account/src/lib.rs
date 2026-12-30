@@ -3,55 +3,59 @@ extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use obiba_common::codec::{hex_decode, BorshWriter, ByteReader};
+use obiba_common::codec::{b64_encode, hex_decode, hex_encode, BorshWriter, StateReader};
+use obiba_common::entry::{args, object, one};
 use obiba_common::json::{set, set_opt, Reader, Writer, R};
+use obiba_common::quorum::{assert_independent, read_ed25519, read_keys, set_hash, QuorumProof, DeskKeys};
 use obiba_common::rt::{self, require, Promise};
+use obiba_common::webauthn::{read_key, Assertion, PasskeyKey};
 use obiba_common::{
-    ed25519_key, emit, guardian_preimage, is_hex_id, signature_bytes, usd_units, AccountId, Base64VecU8, Borsh,
-    FreezePayload, KeyPayload, LimitPayload, NoncePayload, Op, OpKind, PublicKey, Purpose, SignedInvoice, SpendWindow,
-    TokenConfig, TokenPayload, HOUR_NS, MAX_MEMO_LEN, MAX_TOKENS, MAX_TOKEN_DECIMALS, U128, U64,
+    emit, invoice_preimage, is_hex_id, signature_bytes, usd_units, valid_account_id, AccountId, Base64VecU8,
+    Borsh, Op, OpKind, PublicKey, SignedInvoice, SpendWindow, HOUR_NS, MAX_MEMO_LEN, MAX_TOKENS, MAX_TOKEN_DECIMALS, U64,
 };
 
 const TGAS: u64 = 1_000_000_000_000;
+pub const DAY_NS: u64 = 24 * HOUR_NS;
 pub const GAS_FT_TRANSFER: u64 = 15 * TGAS;
 pub const GAS_FT_TRANSFER_CALL: u64 = 100 * TGAS;
-pub const GAS_OP_CALLBACK: u64 = 15 * TGAS;
-pub const GAS_KEYS_CALLBACK: u64 = 10 * TGAS;
+pub const GAS_VIEW: u64 = 10 * TGAS;
+pub const GAS_CALLBACK: u64 = 15 * TGAS;
+pub const GAS_RELEASE_CALLBACK: u64 = 60 * TGAS;
+pub const GAS_MIGRATE: u64 = 30 * TGAS;
 pub const MAX_OP_TTL_NS: u64 = HOUR_NS;
-pub const RAISE_DELAY_NS: u64 = 24 * HOUR_NS;
-pub const RECOVERY_DELAY_NS: u64 = 24 * HOUR_NS;
-pub const MAX_FREEZE_NS: u64 = 72 * HOUR_NS;
-pub const FREEZE_COOLDOWN_NS: u64 = 7 * 24 * HOUR_NS;
-pub const GUARDIAN_CHANGE_DELAY_NS: u64 = 7 * 24 * HOUR_NS;
-pub const MAX_DEVICES: usize = 5;
-pub const MAX_INVOICE_MSG_LEN: usize = 1024;
-pub const MAX_NETWORK_ID_LEN: usize = 16;
-pub const DEVICE_ALLOWANCE: u128 = 250_000_000_000_000_000_000_000;
-pub const DEVICE_METHODS: &str = "execute,pay_invoice,set_limit,cancel_recovery,unfreeze,add_device,remove_device,propose_guardian,rotate_guardian,add_token,disable_token";
+pub const RAISE_DELAY_NS: u64 = DAY_NS;
+pub const RECOVERY_DELAY_NS: u64 = 12 * HOUR_NS;
+pub const REPEAT_RECOVERY_DELAY_NS: u64 = 7 * DAY_NS;
+pub const REPEAT_WINDOW_NS: u64 = 30 * DAY_NS;
+pub const MAX_FREEZE_NS: u64 = 3 * DAY_NS;
+pub const FREEZE_COOLDOWN_NS: u64 = 7 * DAY_NS;
+pub const GUARDIAN_CHANGE_DELAY_NS: u64 = 7 * DAY_NS;
+pub const UPGRADE_DELAY_NS: u64 = 2 * DAY_NS;
+pub const MAX_PASSKEYS: usize = 5;
+pub const MAX_RECENT: usize = 64;
+pub const MAX_INVOICE_LEN: usize = 1024;
+pub const GUARDIAN: u8 = 1;
+pub const DESKS: u8 = 2;
+pub const RECOVERY_KEY: u8 = 4;
+const TAG: &str = "obiba-account/v2";
 const STATE_KEY: &[u8] = b"s";
 const SEC_NS: u64 = 1_000_000_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Purpose {
+    Payment,
+    Change,
+    BeginRecovery,
+    CancelRecovery,
+    Freeze,
+    Veto,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpStatus {
     Pending,
     Done,
     Failed,
-}
-
-impl OpStatus {
-    fn name(self) -> &'static str {
-        match self {
-            OpStatus::Pending => "Pending",
-            OpStatus::Done => "Done",
-            OpStatus::Failed => "Failed",
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OpView {
-    pub status: OpStatus,
-    pub cosigned: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -74,817 +78,765 @@ pub struct OpCallback {
     pub cosigned: bool,
 }
 
-impl OpCallback {
-    fn encode(&self) -> Vec<u8> {
-        let mut w = BorshWriter::new();
-        w.str(&self.op_id).u8(self.kind as u8).str(self.token.as_str()).u128(self.amount).u128(self.counted_usd);
-        w.u8(self.decimals).u64(self.spent_hour).u8(self.cosigned as u8);
-        w.0
-    }
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Proofs(pub Vec<(u8, Base64VecU8)>, pub Option<QuorumProof>);
 
-    pub fn decode(b: &[u8]) -> Option<Self> {
-        let mut r = ByteReader::new(b);
-        let v = OpCallback {
-            op_id: r.string()?,
-            kind: OpKind::from_u8(r.u8()?)?,
-            token: AccountId::parse_str(&r.string()?)?,
-            amount: r.u128()?,
-            counted_usd: r.u128()?,
-            decimals: r.u8()?,
-            spent_hour: r.u64()?,
-            cosigned: r.bool()?,
-        };
-        r.done().then_some(v)
-    }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Change {
+    Limits { daily: u128, max_op: Option<u128> },
+    AddPasskey(PasskeyKey),
+    RemovePasskey(PasskeyKey),
+    AddToken(AccountId, u8),
+    RemoveToken(AccountId),
+    Unfreeze,
+    SetGuardian([u8; 32]),
+    SetDesks(DeskKeys),
+    SetRecoveryKey(Option<[u8; 32]>),
+    Upgrade([u8; 32]),
+    CancelPending,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Recovery {
-    pub new_key: PublicKey,
-    pub executable_at_ns: U64,
+    pub new_key: PasskeyKey,
+    pub at_ns: u64,
+    pub repeat: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PendingLimit {
-    pub new_limit: U128,
-    pub effective_at_ns: U64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GuardianChange {
-    pub new_guardian: PublicKey,
-    pub effective_at_ns: U64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TokenInit {
-    pub token: AccountId,
-    pub decimals: u8,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TokenView {
-    pub token: AccountId,
-    pub decimals: u8,
-    pub enabled: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PolicyView {
-    pub tokens: Vec<TokenView>,
-    pub pay_contract: AccountId,
-    pub network_id: String,
-    pub guardian: PublicKey,
-    pub guardian_nonce: U64,
-    pub devices: Vec<PublicKey>,
-    pub daily_limit: U128,
-    pub effective_daily_limit: U128,
-    pub pending_limit: Option<PendingLimit>,
-    pub max_op_amount: U128,
-    pub spent_24h: U128,
-    pub frozen_until_ns: U64,
-    pub last_freeze_start_ns: U64,
-    pub recovery: Option<Recovery>,
-    pub guardian_change: Option<GuardianChange>,
-}
-
-impl PolicyView {
-    pub fn to_json(&self) -> String {
-        let mut w = Writer::new();
-        w.raw("{").key("tokens").raw("[");
-        for t in &self.tokens {
-            w.item().raw("{").account("token", &t.token).key("decimals").uint(t.decimals as u128);
-            w.key("enabled").bool(t.enabled).raw("}");
-        }
-        w.raw("]").account("pay_contract", &self.pay_contract).key("network_id").str(&self.network_id);
-        w.key("invoice_payer_binding").bool(true);
-        w.pk("guardian", &self.guardian).u128("guardian_nonce", self.guardian_nonce.0 as u128);
-        w.key("devices").raw("[");
-        for d in &self.devices {
-            let s = d.to_string_repr();
-            w.item().str(&s);
-        }
-        w.raw("]").u128("daily_limit", self.daily_limit.0).u128("effective_daily_limit", self.effective_daily_limit.0);
-        w.key("pending_limit");
-        match &self.pending_limit {
-            Some(p) => w.raw("{").u128("new_limit", p.new_limit.0).u128("effective_at_ns", p.effective_at_ns.0 as u128).raw("}"),
-            None => w.null(),
-        };
-        w.u128("max_op_amount", self.max_op_amount.0).u128("spent_24h", self.spent_24h.0);
-        w.u128("frozen_until_ns", self.frozen_until_ns.0 as u128).u128("last_freeze_start_ns", self.last_freeze_start_ns.0 as u128);
-        w.key("recovery");
-        match &self.recovery {
-            Some(r) => w.raw("{").pk("new_key", &r.new_key).u128("executable_at_ns", r.executable_at_ns.0 as u128).raw("}"),
-            None => w.null(),
-        };
-        w.key("guardian_change");
-        match &self.guardian_change {
-            Some(g) => w.raw("{").pk("new_guardian", &g.new_guardian).u128("effective_at_ns", g.effective_at_ns.0 as u128).raw("}"),
-            None => w.null(),
-        };
-        w.raw("}");
-        w.into_string()
-    }
+pub struct Limits {
+    pub daily: u128,
+    pub max_op: Option<u128>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ObibaAccount {
-    tokens: Vec<(AccountId, TokenConfig)>,
-    pay_contract: AccountId,
-    network_id: String,
-    guardian: PublicKey,
-    guardian_nonce: u64,
-    devices: Vec<PublicKey>,
-    daily_limit: u128,
-    max_op_amount: u128,
-    pending_limit: Option<PendingLimit>,
-    window: SpendWindow,
-    recent: Vec<RecentOp>,
-    frozen_until_ns: u64,
-    last_freeze_start_ns: u64,
-    recovery: Option<Recovery>,
-    guardian_change: Option<GuardianChange>,
+    pub tokens: Vec<(AccountId, u8)>,
+    pub pay_contract: AccountId,
+    pub intents: AccountId,
+    pub governance: AccountId,
+    pub network_id: String,
+    pub rp_id: String,
+    pub guardian: [u8; 32],
+    pub desks: [u8; 32],
+    pub recovery_key: Option<[u8; 32]>,
+    pub nonce: u64,
+    pub passkeys: Vec<PasskeyKey>,
+    pub limits: Limits,
+    pub pending_limits: Option<(Limits, u64)>,
+    pub window: SpendWindow,
+    pub recent: Vec<RecentOp>,
+    pub frozen_until_ns: u64,
+    pub last_freeze_ns: u64,
+    pub recovery: Option<Recovery>,
+    pub last_dispute_ns: u64,
+    pub guardian_change: Option<([u8; 32], u64)>,
+    pub upgrade: Option<([u8; 32], u64)>,
 }
 
-fn now() -> u64 {
-    rt::now()
+fn write_opt_u128(w: &mut BorshWriter, v: Option<u128>) {
+    match v {
+        Some(v) => w.u8(1).u128(v),
+        None => w.u8(0),
+    };
 }
 
-fn require_ed25519(key: &PublicKey) {
-    require(ed25519_key(key).is_some(), "ERR_KEY_NOT_ED25519");
+fn write_opt_key(w: &mut BorshWriter, v: &Option<[u8; 32]>) {
+    match v {
+        Some(v) => w.u8(1).raw(v),
+        None => w.u8(0),
+    };
 }
 
-fn key32(key: &PublicKey) -> [u8; 32] {
-    ed25519_key(key).unwrap_or_else(|| rt::panic_str("ERR_KEY_NOT_ED25519"))
+fn write_timed(w: &mut BorshWriter, v: &Option<([u8; 32], u64)>) {
+    match v {
+        Some((k, t)) => w.u8(1).raw(k).u64(*t),
+        None => w.u8(0),
+    };
 }
 
-fn event_obj(f: impl FnOnce(&mut Writer)) -> String {
-    let mut w = Writer::new();
-    w.raw("{");
-    f(&mut w);
-    w.raw("}");
-    w.into_string()
+fn write_limits(w: &mut BorshWriter, l: &Limits) {
+    w.u128(l.daily);
+    write_opt_u128(w, l.max_op);
 }
 
-fn op_memo(op: &Op) -> String {
-    let mut memo = String::from("obiba:");
-    memo.push_str(&op.op_id);
-    if let Some(m) = &op.memo {
-        memo.push(':');
-        memo.push_str(m);
+fn read_limits(r: &mut StateReader) -> Limits {
+    Limits { daily: r.u128(), max_op: r.opt(|r| r.u128()) }
+}
+
+impl OpCallback {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = BorshWriter::new();
+        w.short(&self.op_id).u8(self.kind as u8).short(self.token.as_str()).u128(self.amount).u128(self.counted_usd);
+        w.u8(self.decimals).u64(self.spent_hour).u8(self.cosigned as u8);
+        w.0
     }
-    memo
+
+    pub fn decode(b: &[u8]) -> Self {
+        let mut r = StateReader::new(b);
+        let v = OpCallback {
+            op_id: r.short(),
+            kind: OpKind::from_u8(r.u8()).unwrap_or_else(|| rt::panic_str("ERR_STATE")),
+            token: AccountId::from_trusted(r.short()),
+            amount: r.u128(),
+            counted_usd: r.u128(),
+            decimals: r.u8(),
+            spent_hour: r.u64(),
+            cosigned: r.flag(),
+        };
+        r.finish();
+        v
+    }
+}
+
+impl Change {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = BorshWriter::new();
+        match self {
+            Change::Limits { daily, max_op } => {
+                w.u8(0).u128(*daily);
+                write_opt_u128(&mut w, *max_op);
+            }
+            Change::AddPasskey(k) => {
+                w.u8(1).raw(k);
+            }
+            Change::RemovePasskey(k) => {
+                w.u8(2).raw(k);
+            }
+            Change::AddToken(t, d) => {
+                w.u8(3).str(t.as_str()).u8(*d);
+            }
+            Change::RemoveToken(t) => {
+                w.u8(4).str(t.as_str());
+            }
+            Change::Unfreeze => {
+                w.u8(5);
+            }
+            Change::SetGuardian(k) => {
+                w.u8(6).raw(k);
+            }
+            Change::SetDesks(keys) => {
+                w.u8(7);
+                for k in keys {
+                    w.raw(k);
+                }
+            }
+            Change::SetRecoveryKey(k) => write_opt_key(w.u8(8), k),
+            Change::Upgrade(h) => {
+                w.u8(9).raw(h);
+            }
+            Change::CancelPending => {
+                w.u8(10);
+            }
+        }
+        w.0
+    }
+
+    pub fn read(r: &mut Reader) -> R<Self> {
+        let (mut kind, mut passkey, mut key, mut keys, mut token, mut decimals, mut daily, mut max_op, mut hash) =
+            (None, None, None, None, None, None, None, None, None);
+        r.object(|r, k| match k {
+            "type" => set(&mut kind, r.string()),
+            "passkey" => set(&mut passkey, read_key(r)),
+            "public_key" => set_opt(&mut key, r.opt(read_ed25519)),
+            "public_keys" => set(&mut keys, read_keys(r)),
+            "token" => set(&mut token, r.account()),
+            "decimals" => set(&mut decimals, r.uint(MAX_TOKEN_DECIMALS as u128).map(|v| v as u8)),
+            "daily_limit" => set(&mut daily, r.u128_str()),
+            "max_op_amount" => set_opt(&mut max_op, r.opt(|r| r.u128_str())),
+            "code_hash" => set(&mut hash, read_hash(r)),
+            _ => Ok(false),
+        })?;
+        Ok(match kind.ok_or(())?.as_str() {
+            "limits" => Change::Limits { daily: daily.ok_or(())?.0, max_op: max_op.ok_or(())?.map(|v| v.0) },
+            "add_passkey" => Change::AddPasskey(passkey.ok_or(())?),
+            "remove_passkey" => Change::RemovePasskey(passkey.ok_or(())?),
+            "add_token" => Change::AddToken(token.ok_or(())?, decimals.ok_or(())?),
+            "remove_token" => Change::RemoveToken(token.ok_or(())?),
+            "unfreeze" => Change::Unfreeze,
+            "set_guardian" => Change::SetGuardian(key.flatten().ok_or(())?),
+            "set_desks" => Change::SetDesks(keys.ok_or(())?),
+            "set_recovery_key" => Change::SetRecoveryKey(key.ok_or(())?),
+            "upgrade" => Change::Upgrade(hash.ok_or(())?),
+            "cancel_pending" => Change::CancelPending,
+            _ => return Err(()),
+        })
+    }
+}
+
+impl Proofs {
+    pub fn read(r: &mut Reader) -> R<Self> {
+        let (mut g, mut v, mut k) = (None, None, None);
+        r.object(|r, f| match f {
+            "guardian" => set_opt(&mut g, r.opt(|r| r.base64())),
+            "desks" => set_opt(&mut v, r.opt(QuorumProof::read)),
+            "recovery_key" => set_opt(&mut k, r.opt(|r| r.base64())),
+            _ => Ok(false),
+        })?;
+        Ok(Proofs([(GUARDIAN, g), (RECOVERY_KEY, k)].into_iter().filter_map(|(role, s)| Some((role, s??))).collect(), v.flatten()))
+    }
+}
+
+fn read_hash(r: &mut Reader) -> R<[u8; 32]> {
+    hex_decode(&r.string()?).and_then(|b| b.as_slice().try_into().ok()).ok_or(())
 }
 
 fn op_key(op_id: &str) -> [u8; 16] {
-    let bytes = hex_decode(op_id).unwrap_or_else(|| rt::panic_str("ERR_OP_ID"));
-    bytes.as_slice().try_into().unwrap_or_else(|_| rt::panic_str("ERR_OP_ID"))
+    hex_decode(op_id).and_then(|b| b.as_slice().try_into().ok()).unwrap_or_else(|| rt::panic_str("ERR_OP_ID"))
+}
+
+pub fn payment_payload(op: &Op, invoice_hash: Option<[u8; 32]>) -> Vec<u8> {
+    let mut w = BorshWriter::new();
+    op.encode(&mut w);
+    write_opt_key(&mut w, &invoice_hash);
+    w.0
+}
+
+pub fn change_payload(nonce: u64, change: &Change) -> Vec<u8> {
+    let mut w = BorshWriter::new();
+    w.u64(nonce).raw(&change.encode());
+    w.0
+}
+
+pub fn passkey_payload(nonce: u64, key: &PasskeyKey) -> Vec<u8> {
+    let mut w = BorshWriter::new();
+    w.u64(nonce).raw(key);
+    w.0
+}
+
+pub fn time_payload(nonce: u64, until_ns: u64) -> Vec<u8> {
+    let mut w = BorshWriter::new();
+    w.u64(nonce).u64(until_ns);
+    w.0
 }
 
 impl ObibaAccount {
-    pub fn new(
-        tokens: Vec<TokenInit>,
-        pay_contract: AccountId,
-        network_id: String,
-        guardian: PublicKey,
-        device: PublicKey,
-        daily_limit: U128,
-        max_op_amount: U128,
-    ) -> Self {
+    pub fn check(self) -> Self {
         let me = rt::current_account();
         require(me.get_parent_account_id() == Some(rt::predecessor().as_str()), "ERR_ONLY_PARENT_CAN_INIT");
-        require(!network_id.is_empty() && network_id.len() <= MAX_NETWORK_ID_LEN, "ERR_NETWORK_ID");
-        require_ed25519(&guardian);
-        require_ed25519(&device);
-        require(guardian != device, "ERR_GUARDIAN_IS_DEVICE");
-        require(max_op_amount.0 > 0, "ERR_MAX_OP_AMOUNT");
-        require(daily_limit.0 <= max_op_amount.0, "ERR_LIMIT_ABOVE_MAX_OP");
-        require(pay_contract != me, "ERR_SELF_REFERENCE");
-        require(!tokens.is_empty() && tokens.len() <= MAX_TOKENS, "ERR_TOKEN_COUNT");
-        let mut registry: Vec<(AccountId, TokenConfig)> = Vec::with_capacity(tokens.len());
-        for t in tokens {
-            require(t.decimals <= MAX_TOKEN_DECIMALS, "ERR_TOKEN_DECIMALS");
-            require(t.token != me && t.token != pay_contract, "ERR_SELF_REFERENCE");
-            require(!registry.iter().any(|(id, _)| *id == t.token), "ERR_TOKEN_DUPLICATE");
-            registry.push((t.token, TokenConfig { decimals: t.decimals, enabled: true }));
+        require(!self.network_id.is_empty() && !self.rp_id.is_empty(), "ERR_NETWORK_ID");
+        require(!self.tokens.is_empty() && self.tokens.len() <= MAX_TOKENS, "ERR_TOKEN_COUNT");
+        for (i, (t, _)) in self.tokens.iter().enumerate() {
+            require(*t != me && *t != self.pay_contract && *t != self.intents, "ERR_SELF_REFERENCE");
+            require(self.tokens[..i].iter().all(|(o, _)| o != t), "ERR_TOKEN_DUPLICATE");
         }
-        Self {
-            tokens: registry,
-            pay_contract,
-            network_id,
-            guardian,
-            guardian_nonce: 0,
-            devices: alloc::vec![device],
-            daily_limit: daily_limit.0,
-            max_op_amount: max_op_amount.0,
-            pending_limit: None,
-            window: SpendWindow::default(),
-            recent: Vec::new(),
-            frozen_until_ns: 0,
-            last_freeze_start_ns: 0,
-            recovery: None,
-            guardian_change: None,
+        self
+    }
+
+    pub fn digest(&self, purpose: Purpose, payload: &[u8]) -> [u8; 32] {
+        let mut w = BorshWriter::new();
+        w.str(TAG).str(&self.network_id).str(rt::current_account().as_str()).u8(purpose as u8).bytes(payload);
+        rt::sha256_array(&w.0)
+    }
+
+    fn customer(&self, digest: &[u8; 32], approval: &Assertion) {
+        require(self.passkeys.contains(&approval.key), "ERR_UNKNOWN_PASSKEY");
+        require(approval.verify(&self.rp_id, digest), "ERR_BAD_PASSKEY_SIGNATURE");
+    }
+
+    fn proofs(&self, digest: &[u8; 32], proofs: &Proofs) -> u8 {
+        let mut seen = 0;
+        for (role, sig) in &proofs.0 {
+            let key = match *role {
+                GUARDIAN => Some(self.guardian),
+                RECOVERY_KEY => self.recovery_key,
+                _ => None,
+            };
+            let ok = match (key, signature_bytes(sig)) {
+                (Some(k), Some(s)) => rt::verify_ed25519(&s, digest, &k),
+                _ => false,
+            };
+            require(ok, "ERR_BAD_PROOF");
+            seen |= role;
+        }
+        if let Some(q) = &proofs.1 {
+            q.check(&self.desks, digest, &[self.guardian, self.recovery_key.unwrap_or(self.guardian)]);
+            seen |= DESKS;
+        }
+        seen
+    }
+
+    fn assert_open(&self) {
+        require(rt::now() >= self.frozen_until_ns, "ERR_FROZEN");
+        require(self.recovery.is_none(), "ERR_RECOVERY_ACTIVE");
+    }
+
+    fn decimals(&self, token: &AccountId) -> Option<u8> {
+        self.tokens.iter().find(|(id, _)| id == token).map(|(_, d)| *d)
+    }
+
+    fn apply_pending_limits(&mut self) {
+        if let Some((l, _)) = self.pending_limits.take_if(|(_, at)| rt::now() >= *at) {
+            self.limits = l;
         }
     }
 
-    pub fn execute(&mut self, op: Op, guardian_sig: Option<Base64VecU8>) -> Promise {
-        self.assert_device();
-        self.assert_not_frozen();
-        self.prune();
-        require(op.receiver != rt::current_account(), "ERR_SELF_TRANSFER");
-        let callback = self.admit(&op, OpKind::Transfer, guardian_sig.as_ref());
-        let mut args = Writer::new();
-        args.raw("{").account("receiver_id", &op.receiver).u128("amount", op.amount.0).key("memo").str(&op_memo(&op)).raw("}");
-        Promise::new(&op.token)
-            .call("ft_transfer", args.0.as_bytes(), 1, GAS_FT_TRANSFER)
-            .then(&rt::current_account())
-            .call("on_op_result", &callback.encode(), 0, GAS_OP_CALLBACK)
-    }
+    pub fn execute(&mut self, op: Op, invoice: Option<SignedInvoice>, approval: Assertion, proofs: Proofs) -> Promise {
+        let me = rt::current_account();
+        let t = rt::now();
+        self.assert_open();
+        self.recent.retain(|r| r.status == OpStatus::Pending || r.expires_s.saturating_mul(SEC_NS) > t);
+        require(self.recent.len() < MAX_RECENT, "ERR_TOO_MANY_OPS");
+        require(is_hex_id(&op.op_id), "ERR_OP_ID");
+        require(op.amount.0 > 0, "ERR_ZERO_AMOUNT");
+        require(op.token != me && op.receiver != me, "ERR_SELF_TRANSFER");
+        require(op.expires_at_ns.0 > t, "ERR_OP_EXPIRED");
+        require(op.expires_at_ns.0 <= t + MAX_OP_TTL_NS, "ERR_OP_TTL");
+        require(op.memo.as_ref().is_none_or(|m| m.len() <= MAX_MEMO_LEN), "ERR_MEMO_TOO_LONG");
+        let id = op_key(&op.op_id);
+        require(self.recent.iter().all(|r| r.id != id), "ERR_OP_REPLAY");
+        let decimals = self.decimals(&op.token);
 
-    pub fn pay_invoice(&mut self, op: Op, invoice: SignedInvoice, guardian_sig: Option<Base64VecU8>) -> Promise {
-        self.assert_device();
-        self.assert_not_frozen();
-        self.prune();
-        require(op.receiver == self.pay_contract, "ERR_RECEIVER_NOT_PAY_CONTRACT");
-        require(op.amount == invoice.invoice.amount, "ERR_INVOICE_AMOUNT");
-        require(op.token == invoice.invoice.token, "ERR_INVOICE_TOKEN");
-        require(self.enabled_token(&op.token).is_some(), "ERR_TOKEN_NOT_ENABLED");
-        require(op.memo.as_deref() == Some(invoice.invoice.invoice_id.as_str()), "ERR_INVOICE_NOT_BOUND_TO_OP");
-        require(invoice.invoice.expires_at_ns.0 > now(), "ERR_INVOICE_EXPIRED");
-        require(invoice.invoice.payer.as_ref().is_none_or(|payer| *payer == rt::current_account()), "ERR_INVOICE_PAYER");
-        let msg = invoice.to_json();
-        require(msg.len() <= MAX_INVOICE_MSG_LEN, "ERR_INVOICE_TOO_LONG");
-        let callback = self.admit(&op, OpKind::PayInvoice, guardian_sig.as_ref());
-        let mut args = Writer::new();
-        args.raw("{").account("receiver_id", &op.receiver).u128("amount", op.amount.0).key("memo").str(&op_memo(&op));
-        args.key("msg").str(&msg).raw("}");
-        Promise::new(&op.token)
-            .call("ft_transfer_call", args.0.as_bytes(), 1, GAS_FT_TRANSFER_CALL)
-            .then(&rt::current_account())
-            .call("on_op_result", &callback.encode(), 0, GAS_OP_CALLBACK)
+        let mut memo = String::from("obiba:");
+        memo.push_str(&op.op_id);
+        let mut invoice_hash = None;
+        let msg = match (op.kind, &invoice) {
+            (OpKind::Transfer, None) => {
+                if let Some(m) = &op.memo {
+                    memo.push(':');
+                    memo.push_str(m);
+                }
+                None
+            }
+            (OpKind::Deposit, None) => {
+                require(op.receiver == self.intents, "ERR_RECEIVER");
+                let to = op.memo.clone().filter(|m| valid_account_id(m));
+                Some(to.unwrap_or_else(|| rt::panic_str("ERR_DEPOSIT_ACCOUNT")))
+            }
+            (OpKind::PayInvoice, Some(signed)) => {
+                let i = &signed.invoice;
+                require(op.receiver == self.pay_contract, "ERR_RECEIVER");
+                require(i.amount == op.amount && i.token == op.token, "ERR_INVOICE_AMOUNT");
+                require(op.memo.as_deref() == Some(i.invoice_id.as_str()), "ERR_INVOICE_NOT_BOUND_TO_OP");
+                require(i.expires_at_ns.0 > t, "ERR_INVOICE_EXPIRED");
+                require(i.payer.as_ref().is_none_or(|p| *p == me), "ERR_INVOICE_PAYER");
+                invoice_hash = Some(rt::sha256_array(&invoice_preimage(&self.network_id, &self.pay_contract, i)));
+                let m = signed.to_json();
+                require(m.len() <= MAX_INVOICE_LEN, "ERR_INVOICE_TOO_LONG");
+                Some(m)
+            }
+            _ => rt::panic_str("ERR_OP_KIND"),
+        };
+        require(decimals.is_some() || msg.is_none(), "ERR_TOKEN_NOT_ENABLED");
+
+        let digest = self.digest(Purpose::Payment, &payment_payload(&op, invoice_hash));
+        self.customer(&digest, &approval);
+        let cosigned = self.proofs(&digest, &proofs) & GUARDIAN != 0;
+
+        self.apply_pending_limits();
+        let hour = SpendWindow::hour_of(t);
+        self.window.roll(hour);
+        let counted_usd = match decimals {
+            Some(d) => usd_units(op.amount.0, d).unwrap_or_else(|| rt::panic_str("ERR_AMOUNT_OVERFLOW")),
+            None => 0,
+        };
+        require(self.limits.max_op.is_none_or(|max| counted_usd <= max), "ERR_ABOVE_MAX_OP_AMOUNT");
+        let within = decimals.is_some() && self.window.spent().checked_add(counted_usd).is_some_and(|total| total <= self.limits.daily);
+        require(within || cosigned, "ERR_GUARDIAN_REQUIRED");
+        self.window.add(counted_usd);
+        self.recent.push(RecentOp { id, expires_s: op.expires_at_ns.0.div_ceil(SEC_NS), status: OpStatus::Pending, cosigned });
+        emit("op_submitted", &object(|w| {
+            w.key("op_id").str(&op.op_id).key("kind").str(op.kind.name()).account("token", &op.token);
+            w.account("receiver", &op.receiver).u128("amount", op.amount.0).u128("usd", counted_usd).key("cosigned").bool(cosigned);
+        }));
+
+        let mut a = Writer::new();
+        a.raw("{").account("receiver_id", &op.receiver).u128("amount", op.amount.0).key("memo").str(&memo);
+        let (method, gas) = match &msg {
+            Some(m) => {
+                a.key("msg").str(m);
+                ("ft_transfer_call", GAS_FT_TRANSFER_CALL)
+            }
+            None => ("ft_transfer", GAS_FT_TRANSFER),
+        };
+        a.raw("}");
+        let cb = OpCallback {
+            op_id: op.op_id,
+            kind: op.kind,
+            token: op.token.clone(),
+            amount: op.amount.0,
+            counted_usd,
+            decimals: decimals.unwrap_or(0),
+            spent_hour: hour,
+            cosigned,
+        };
+        Promise::new(&op.token).call(method, a.0.as_bytes(), 1, gas).then(&me).call("on_op_result", &cb.encode(), 0, GAS_CALLBACK)
     }
 
     pub fn on_op_result(&mut self, cb: OpCallback) {
         require(rt::results_count() == 1, "ERR_NOT_A_CALLBACK");
         let id = op_key(&cb.op_id);
-        let Some(index) = self.recent.iter().position(|r| r.id == id) else {
-            emit("op_result_orphaned", &event_obj(|w| {
-                w.key("op_id").str(&cb.op_id);
-            }));
+        let Some(op) = self.recent.iter_mut().find(|r| r.id == id && r.status == OpStatus::Pending) else {
             return;
         };
-        if self.recent[index].status != OpStatus::Pending {
-            return;
-        }
-        self.window.roll(SpendWindow::hour_of(now()));
-        let amount = cb.amount;
-        let used = match rt::result_bounded(0, 64) {
-            Err(_) => 0,
-            Ok(bytes) => match cb.kind {
-                OpKind::Transfer => amount,
-                OpKind::PayInvoice => parse_used(&bytes).map(|u| u.min(amount)).unwrap_or(amount),
-            },
+        let used = match (rt::result_bounded(0, 64), cb.kind) {
+            (Err(_), _) => 0,
+            (Ok(_), OpKind::Transfer) => cb.amount,
+            (Ok(b), _) => Reader::new(&b).u128_str().map_or(cb.amount, |v| v.0.min(cb.amount)),
         };
+        op.status = if used == 0 { OpStatus::Failed } else { OpStatus::Done };
+        self.window.roll(SpendWindow::hour_of(rt::now()));
         let used_usd = usd_units(used, cb.decimals).unwrap_or(cb.counted_usd);
         self.window.release(cb.counted_usd.saturating_sub(used_usd), cb.spent_hour);
-        self.recent[index].status = if used == 0 { OpStatus::Failed } else { OpStatus::Done };
-        let event = if used == 0 { "op_failed" } else { "op_executed" };
-        emit(event, &event_obj(|w| {
+        emit(if used == 0 { "op_failed" } else { "op_executed" }, &object(|w| {
             w.key("op_id").str(&cb.op_id).key("kind").str(cb.kind.name()).account("token", &cb.token);
-            w.u128("amount", amount).u128("used", used).key("cosigned").bool(cb.cosigned);
+            w.u128("amount", cb.amount).u128("used", used).key("cosigned").bool(cb.cosigned);
         }));
     }
 
-    pub fn set_limit(&mut self, new_limit: U128, guardian_sig: Option<Base64VecU8>, guardian_nonce: Option<U64>) {
-        self.assert_device();
-        let current = self.apply_pending_limit();
-        if new_limit.0 <= current {
-            self.daily_limit = new_limit.0;
-            self.pending_limit = None;
-            emit("limit_lowered", &event_obj(|w| {
-                w.u128("new_limit", new_limit.0);
-            }));
-            return;
-        }
-        self.assert_not_frozen();
-        require(new_limit.0 <= self.max_op_amount.saturating_mul(24), "ERR_LIMIT_TOO_HIGH");
-        let nonce = guardian_nonce.unwrap_or_else(|| rt::panic_str("ERR_GUARDIAN_REQUIRED"));
-        let sig = guardian_sig.unwrap_or_else(|| rt::panic_str("ERR_GUARDIAN_REQUIRED"));
-        self.verify_guardian(Purpose::RaiseLimit, &LimitPayload { new_limit, guardian_nonce: nonce }, &sig);
-        self.take_nonce(nonce);
-        let effective_at = now() + RAISE_DELAY_NS;
-        self.pending_limit = Some(PendingLimit { new_limit, effective_at_ns: U64(effective_at) });
-        emit("limit_raise_scheduled", &event_obj(|w| {
-            w.u128("new_limit", new_limit.0).u128("effective_at_ns", effective_at as u128);
+    pub fn change(&mut self, change: Change, approval: Assertion, proofs: Proofs) {
+        let digest = self.digest(Purpose::Change, &change_payload(self.nonce, &change));
+        self.customer(&digest, &approval);
+        let roles = self.proofs(&digest, &proofs);
+        self.nonce += 1;
+        let t = rt::now();
+        let guarded = |ok: bool| require(ok, "ERR_GUARDIAN_REQUIRED");
+        let event = match change {
+            Change::Limits { daily, max_op } => {
+                self.apply_pending_limits();
+                let lower = daily <= self.limits.daily
+                    && match (max_op, self.limits.max_op) {
+                        (_, None) => true,
+                        (Some(new), Some(old)) => new <= old,
+                        (None, Some(_)) => false,
+                    };
+                let next = Limits { daily, max_op };
+                if lower {
+                    self.limits = next;
+                    self.pending_limits = None;
+                    "limits_lowered"
+                } else {
+                    self.assert_open();
+                    guarded(roles & GUARDIAN != 0);
+                    self.pending_limits = Some((next, t + RAISE_DELAY_NS));
+                    "limits_raise_scheduled"
+                }
+            }
+            Change::AddPasskey(k) => {
+                self.assert_open();
+                guarded(roles & GUARDIAN != 0);
+                require(!self.passkeys.contains(&k), "ERR_PASSKEY_EXISTS");
+                require(self.passkeys.len() < MAX_PASSKEYS, "ERR_TOO_MANY_PASSKEYS");
+                self.passkeys.push(k);
+                "passkey_added"
+            }
+            Change::RemovePasskey(k) => {
+                require(self.recovery.is_none(), "ERR_RECOVERY_ACTIVE");
+                guarded(roles & GUARDIAN != 0);
+                require(self.passkeys.contains(&k), "ERR_UNKNOWN_PASSKEY");
+                require(self.passkeys.len() > 1, "ERR_LAST_PASSKEY");
+                self.passkeys.retain(|p| *p != k);
+                "passkey_removed"
+            }
+            Change::AddToken(token, d) => {
+                self.assert_open();
+                guarded(roles & GUARDIAN != 0);
+                require(token != rt::current_account() && token != self.pay_contract && token != self.intents, "ERR_SELF_REFERENCE");
+                require(self.decimals(&token).is_none(), "ERR_TOKEN_DUPLICATE");
+                require(self.tokens.len() < MAX_TOKENS, "ERR_TOKEN_COUNT");
+                self.tokens.push((token, d));
+                "token_enabled"
+            }
+            Change::RemoveToken(token) => {
+                self.tokens.retain(|(id, _)| *id != token);
+                "token_disabled"
+            }
+            Change::Unfreeze => {
+                guarded(roles & GUARDIAN != 0);
+                self.frozen_until_ns = 0;
+                "unfrozen"
+            }
+            Change::SetGuardian(k) => {
+                require(self.recovery.is_none(), "ERR_RECOVERY_ACTIVE");
+                require(Some(k) != self.recovery_key, "ERR_KEY_NOT_INDEPENDENT");
+                if roles != 0 {
+                    self.guardian = k;
+                    self.guardian_change = None;
+                    "guardian_rotated"
+                } else {
+                    self.guardian_change = Some((k, t + GUARDIAN_CHANGE_DELAY_NS));
+                    "guardian_change_proposed"
+                }
+            }
+            Change::SetDesks(keys) => {
+                self.assert_open();
+                guarded(roles & GUARDIAN != 0);
+                assert_independent(&keys, &[self.guardian, self.recovery_key.unwrap_or(self.guardian)]);
+                self.desks = set_hash(&keys);
+                "desks_changed"
+            }
+            Change::SetRecoveryKey(k) => {
+                self.assert_open();
+                guarded(roles & GUARDIAN != 0);
+                require(k != Some(self.guardian), "ERR_KEY_NOT_INDEPENDENT");
+                self.recovery_key = k;
+                "recovery_key_changed"
+            }
+            Change::Upgrade(hash) => {
+                self.assert_open();
+                guarded(roles & GUARDIAN != 0);
+                self.upgrade = Some((hash, t + UPGRADE_DELAY_NS));
+                "upgrade_scheduled"
+            }
+            Change::CancelPending => {
+                self.clear_pending();
+                "pending_cancelled"
+            }
+        };
+        emit(event, &object(|w| {
+            w.u128("nonce", self.nonce as u128 - 1);
         }));
     }
 
-    pub fn add_device(&mut self, public_key: PublicKey, guardian_sig: Base64VecU8, guardian_nonce: U64) -> Promise {
-        self.assert_device();
-        self.assert_not_frozen();
-        require_ed25519(&public_key);
-        require(public_key != self.guardian, "ERR_GUARDIAN_IS_DEVICE");
-        require(!self.devices.contains(&public_key), "ERR_DEVICE_EXISTS");
-        require(self.devices.len() < MAX_DEVICES, "ERR_TOO_MANY_DEVICES");
-        self.verify_guardian(Purpose::AddDevice, &KeyPayload { public_key: public_key.clone(), guardian_nonce }, &guardian_sig);
-        self.take_nonce(guardian_nonce);
-        let previous = self.devices.clone();
-        self.devices.push(public_key.clone());
-        emit("device_added", &event_obj(|w| {
-            w.pk("public_key", &public_key);
-        }));
-        let recovery = self.recovery.clone();
-        add_device_key(Promise::new(&rt::current_account()), &public_key).then(&rt::current_account()).call(
-            "on_keys_result",
-            &encode_keys(&previous, &recovery),
-            0,
-            GAS_KEYS_CALLBACK,
-        )
+    fn clear_pending(&mut self) {
+        self.pending_limits = None;
+        self.guardian_change = None;
+        self.upgrade = None;
     }
 
-    pub fn remove_device(&mut self, public_key: PublicKey, guardian_sig: Base64VecU8, guardian_nonce: U64) -> Promise {
-        self.assert_device();
-        require(self.devices.contains(&public_key), "ERR_UNKNOWN_DEVICE");
-        require(self.devices.len() > 1, "ERR_LAST_DEVICE");
-        self.verify_guardian(Purpose::RemoveDevice, &KeyPayload { public_key: public_key.clone(), guardian_nonce }, &guardian_sig);
-        self.take_nonce(guardian_nonce);
-        let previous = self.devices.clone();
-        self.devices.retain(|d| d != &public_key);
-        emit("device_removed", &event_obj(|w| {
-            w.pk("public_key", &public_key);
-        }));
-        let recovery = self.recovery.clone();
-        Promise::new(&rt::current_account())
-            .delete_key(&public_key)
-            .then(&rt::current_account())
-            .call("on_keys_result", &encode_keys(&previous, &recovery), 0, GAS_KEYS_CALLBACK)
+    pub fn veto(&mut self, proofs: Proofs) {
+        let digest = self.digest(Purpose::Veto, &time_payload(self.nonce, 0));
+        require(self.proofs(&digest, &proofs) != 0, "ERR_GUARDIAN_REQUIRED");
+        self.nonce += 1;
+        self.clear_pending();
+        emit("pending_vetoed", "{}");
     }
 
-    pub fn begin_recovery(&mut self, new_key: PublicKey, guardian_sig: Base64VecU8, guardian_nonce: U64) {
-        require_ed25519(&new_key);
-        require(new_key != self.guardian, "ERR_GUARDIAN_IS_DEVICE");
+    pub fn freeze(&mut self, until_ns: u64, proofs: Proofs) {
+        let t = rt::now();
+        require(until_ns > t && until_ns <= t + MAX_FREEZE_NS, "ERR_FREEZE_WINDOW");
+        require(self.last_freeze_ns == 0 || t >= self.last_freeze_ns + FREEZE_COOLDOWN_NS, "ERR_FREEZE_COOLDOWN");
+        let digest = self.digest(Purpose::Freeze, &time_payload(self.nonce, until_ns));
+        require(self.proofs(&digest, &proofs) != 0, "ERR_GUARDIAN_REQUIRED");
+        self.nonce += 1;
+        self.frozen_until_ns = until_ns;
+        self.last_freeze_ns = t;
+        emit("frozen", &object(|w| {
+            w.u128("until_ns", until_ns as u128);
+        }));
+    }
+
+    pub fn begin_recovery(&mut self, new_key: PasskeyKey, proofs: Proofs) {
         require(self.recovery.is_none(), "ERR_RECOVERY_ACTIVE");
-        self.verify_guardian(Purpose::BeginRecovery, &KeyPayload { public_key: new_key.clone(), guardian_nonce }, &guardian_sig);
-        self.take_nonce(guardian_nonce);
-        let executable_at = now() + RECOVERY_DELAY_NS;
-        self.recovery = Some(Recovery { new_key: new_key.clone(), executable_at_ns: U64(executable_at) });
-        emit("recovery_started", &event_obj(|w| {
-            w.pk("new_key", &new_key).u128("executable_at_ns", executable_at as u128);
+        let digest = self.digest(Purpose::BeginRecovery, &passkey_payload(self.nonce, &new_key));
+        require(self.proofs(&digest, &proofs).count_ones() >= 2, "ERR_TWO_PROOFS_REQUIRED");
+        self.nonce += 1;
+        let t = rt::now();
+        let repeat = self.last_dispute_ns != 0 && t < self.last_dispute_ns + REPEAT_WINDOW_NS;
+        let at_ns = t + if repeat { REPEAT_RECOVERY_DELAY_NS } else { RECOVERY_DELAY_NS };
+        self.recovery = Some(Recovery { new_key, at_ns, repeat });
+        emit("recovery_started", &object(|w| {
+            w.u128("executable_at_ns", at_ns as u128).key("repeat").bool(repeat);
         }));
     }
 
-    pub fn cancel_recovery(&mut self) {
-        self.assert_device();
-        require(self.recovery.take().is_some(), "ERR_NO_RECOVERY");
+    pub fn cancel_recovery(&mut self, approval: Option<Assertion>, proofs: Proofs) {
+        let r = self.recovery.take().unwrap_or_else(|| rt::panic_str("ERR_NO_RECOVERY"));
+        let digest = self.digest(Purpose::CancelRecovery, &passkey_payload(self.nonce, &r.new_key));
+        let mut parties = self.proofs(&digest, &proofs).count_ones();
+        if let Some(a) = &approval {
+            self.customer(&digest, a);
+            parties += 1;
+        }
+        require(parties > r.repeat as u32, "ERR_DISPUTE_NEEDS_SECOND_PARTY");
+        self.nonce += 1;
+        self.last_dispute_ns = rt::now();
         emit("recovery_cancelled", "{}");
     }
 
-    pub fn complete_recovery(&mut self) -> Promise {
-        let recovery = self.recovery.clone().unwrap_or_else(|| rt::panic_str("ERR_NO_RECOVERY"));
-        require(now() >= recovery.executable_at_ns.0, "ERR_RECOVERY_NOT_READY");
-        let previous = self.devices.clone();
-        let mut promise = Promise::new(&rt::current_account());
-        for device in previous.iter().filter(|d| **d != recovery.new_key) {
-            promise = promise.delete_key(device);
-        }
-        if !previous.contains(&recovery.new_key) {
-            promise = add_device_key(promise, &recovery.new_key);
-        }
-        self.devices = alloc::vec![recovery.new_key.clone()];
-        self.recovery = None;
-        emit("recovery_completed", &event_obj(|w| {
-            w.pk("new_key", &recovery.new_key);
-        }));
-        promise.then(&rt::current_account()).call("on_keys_result", &encode_keys(&previous, &Some(recovery)), 0, GAS_KEYS_CALLBACK)
-    }
-
-    pub fn on_keys_result(&mut self, previous_devices: Vec<PublicKey>, previous_recovery: Option<Recovery>) {
-        require(rt::results_count() == 1, "ERR_NOT_A_CALLBACK");
-        if rt::result_bounded(0, 0).is_err() {
-            self.devices = previous_devices;
-            self.recovery = previous_recovery;
-            emit("keys_change_reverted", "{}");
-        }
-    }
-
-    pub fn freeze(&mut self, until_ns: U64, guardian_sig: Base64VecU8, guardian_nonce: U64) {
-        let t = now();
-        require(until_ns.0 > t && until_ns.0 <= t + MAX_FREEZE_NS, "ERR_FREEZE_WINDOW");
-        require(self.last_freeze_start_ns == 0 || t >= self.last_freeze_start_ns + FREEZE_COOLDOWN_NS, "ERR_FREEZE_COOLDOWN");
-        self.verify_guardian(Purpose::Freeze, &FreezePayload { until_ns, guardian_nonce }, &guardian_sig);
-        self.take_nonce(guardian_nonce);
-        self.frozen_until_ns = until_ns.0;
-        self.last_freeze_start_ns = t;
-        emit("frozen", &event_obj(|w| {
-            w.u128("until_ns", until_ns.0 as u128);
-        }));
-    }
-
-    pub fn unfreeze(&mut self, guardian_sig: Base64VecU8, guardian_nonce: U64) {
-        self.assert_device();
-        self.verify_guardian(Purpose::Unfreeze, &NoncePayload { guardian_nonce }, &guardian_sig);
-        self.take_nonce(guardian_nonce);
-        self.frozen_until_ns = 0;
-        emit("unfrozen", "{}");
-    }
-
-    pub fn rotate_guardian(&mut self, new_guardian: PublicKey, guardian_sig: Base64VecU8, guardian_nonce: U64) {
-        self.assert_device();
-        require_ed25519(&new_guardian);
-        require(!self.devices.contains(&new_guardian), "ERR_GUARDIAN_IS_DEVICE");
-        self.verify_guardian(Purpose::RotateGuardian, &KeyPayload { public_key: new_guardian.clone(), guardian_nonce }, &guardian_sig);
-        self.take_nonce(guardian_nonce);
-        self.guardian = new_guardian.clone();
-        self.guardian_change = None;
-        emit("guardian_rotated", &event_obj(|w| {
-            w.pk("new_guardian", &new_guardian);
-        }));
-    }
-
-    pub fn propose_guardian(&mut self, new_guardian: PublicKey) {
-        self.assert_device();
-        require_ed25519(&new_guardian);
-        require(!self.devices.contains(&new_guardian), "ERR_GUARDIAN_IS_DEVICE");
-        let effective_at = now() + GUARDIAN_CHANGE_DELAY_NS;
-        self.guardian_change = Some(GuardianChange { new_guardian: new_guardian.clone(), effective_at_ns: U64(effective_at) });
-        emit("guardian_change_proposed", &event_obj(|w| {
-            w.pk("new_guardian", &new_guardian).u128("effective_at_ns", effective_at as u128);
-        }));
-    }
-
-    pub fn veto_guardian_change(&mut self, guardian_sig: Base64VecU8, guardian_nonce: U64) {
-        let change = self.guardian_change.clone().unwrap_or_else(|| rt::panic_str("ERR_NO_GUARDIAN_CHANGE"));
-        self.verify_guardian(Purpose::VetoGuardianChange, &KeyPayload { public_key: change.new_guardian, guardian_nonce }, &guardian_sig);
-        self.take_nonce(guardian_nonce);
-        self.guardian_change = None;
-        emit("guardian_change_vetoed", "{}");
+    pub fn complete_recovery(&mut self) {
+        let r = self.recovery.take().unwrap_or_else(|| rt::panic_str("ERR_NO_RECOVERY"));
+        require(rt::now() >= r.at_ns, "ERR_RECOVERY_NOT_READY");
+        self.passkeys = alloc::vec![r.new_key];
+        self.last_dispute_ns = 0;
+        self.nonce += 1;
+        self.clear_pending();
+        emit("recovery_completed", "{}");
     }
 
     pub fn apply_guardian_change(&mut self) {
-        let change = self.guardian_change.clone().unwrap_or_else(|| rt::panic_str("ERR_NO_GUARDIAN_CHANGE"));
-        require(now() >= change.effective_at_ns.0, "ERR_GUARDIAN_CHANGE_NOT_READY");
-        self.guardian = change.new_guardian.clone();
-        self.guardian_change = None;
-        emit("guardian_change_applied", &event_obj(|w| {
-            w.pk("new_guardian", &change.new_guardian);
-        }));
+        require(self.recovery.is_none(), "ERR_RECOVERY_ACTIVE");
+        let (k, at) = self.guardian_change.take().unwrap_or_else(|| rt::panic_str("ERR_NO_GUARDIAN_CHANGE"));
+        require(rt::now() >= at, "ERR_GUARDIAN_CHANGE_NOT_READY");
+        require(Some(k) != self.recovery_key, "ERR_KEY_NOT_INDEPENDENT");
+        self.guardian = k;
+        emit("guardian_change_applied", "{}");
     }
 
-    pub fn add_token(&mut self, token: AccountId, decimals: u8, guardian_sig: Base64VecU8, guardian_nonce: U64) {
-        self.assert_device();
-        require(decimals <= MAX_TOKEN_DECIMALS, "ERR_TOKEN_DECIMALS");
-        require(token != rt::current_account() && token != self.pay_contract, "ERR_SELF_REFERENCE");
-        if let Some((_, existing)) = self.tokens.iter().find(|(id, _)| *id == token) {
-            require(existing.decimals == decimals, "ERR_TOKEN_DECIMALS_IMMUTABLE");
-        } else {
-            require(self.tokens.len() < MAX_TOKENS, "ERR_TOKEN_COUNT");
-        }
-        self.verify_guardian(Purpose::AddToken, &TokenPayload { token: token.clone(), decimals, guardian_nonce }, &guardian_sig);
-        self.take_nonce(guardian_nonce);
-        match self.tokens.iter_mut().find(|(id, _)| *id == token) {
-            Some((_, cfg)) => *cfg = TokenConfig { decimals, enabled: true },
-            None => self.tokens.push((token.clone(), TokenConfig { decimals, enabled: true })),
-        }
-        emit("token_enabled", &event_obj(|w| {
-            w.account("token", &token).key("decimals").uint(decimals as u128);
-        }));
+    fn ready_upgrade(&self) -> [u8; 32] {
+        self.assert_open();
+        let (hash, at) = self.upgrade.unwrap_or_else(|| rt::panic_str("ERR_NO_UPGRADE"));
+        require(rt::now() >= at, "ERR_UPGRADE_NOT_READY");
+        hash
     }
 
-    pub fn disable_token(&mut self, token: AccountId) {
-        self.assert_device();
-        let cfg = self
-            .tokens
-            .iter_mut()
-            .find(|(id, _)| *id == token)
-            .map(|(_, c)| c)
-            .unwrap_or_else(|| rt::panic_str("ERR_UNKNOWN_TOKEN"));
-        cfg.enabled = false;
-        emit("token_disabled", &event_obj(|w| {
-            w.account("token", &token);
-        }));
+    pub fn apply_upgrade(&self) -> Promise {
+        let hash = self.ready_upgrade();
+        let mut a = Writer::new();
+        a.raw("{").key("code_hash").str(&hex_encode(&hash)).raw("}");
+        Promise::new(&self.governance)
+            .call("is_release", a.0.as_bytes(), 0, GAS_VIEW)
+            .then(&rt::current_account())
+            .call("on_release", &hash, 0, GAS_RELEASE_CALLBACK)
     }
 
-    pub fn get_policy(&self) -> PolicyView {
-        let t = now();
-        let effective = match &self.pending_limit {
-            Some(p) if t >= p.effective_at_ns.0 => p.new_limit.0,
-            _ => self.daily_limit,
-        };
-        let mut window = self.window.clone();
-        window.roll(SpendWindow::hour_of(t));
-        PolicyView {
-            tokens: self
-                .tokens
-                .iter()
-                .map(|(id, c)| TokenView { token: id.clone(), decimals: c.decimals, enabled: c.enabled })
-                .collect(),
-            pay_contract: self.pay_contract.clone(),
-            network_id: self.network_id.clone(),
-            guardian: self.guardian.clone(),
-            guardian_nonce: U64(self.guardian_nonce),
-            devices: self.devices.clone(),
-            daily_limit: U128(self.daily_limit),
-            effective_daily_limit: U128(effective),
-            pending_limit: self.pending_limit.clone(),
-            max_op_amount: U128(self.max_op_amount),
-            spent_24h: U128(window.spent()),
-            frozen_until_ns: U64(self.frozen_until_ns),
-            last_freeze_start_ns: U64(self.last_freeze_start_ns),
-            recovery: self.recovery.clone(),
-            guardian_change: self.guardian_change.clone(),
-        }
-    }
-
-    pub fn get_op(&self, op_id: String) -> Option<OpView> {
-        let id: [u8; 16] = hex_decode(&op_id)?.as_slice().try_into().ok()?;
-        self.recent.iter().find(|r| r.id == id).map(|r| OpView { status: r.status, cosigned: r.cosigned })
-    }
-
-    fn assert_device(&self) {
-        require(rt::predecessor() == rt::current_account(), "ERR_DEVICE_ONLY");
-    }
-
-    fn assert_not_frozen(&self) {
-        require(now() >= self.frozen_until_ns, "ERR_FROZEN");
-    }
-
-    fn verify_guardian<T: Borsh>(&self, purpose: Purpose, payload: &T, sig: &Base64VecU8) {
-        let preimage = guardian_preimage(&self.network_id, &rt::current_account(), purpose, payload);
-        let digest = rt::sha256_array(&preimage);
-        let signature = signature_bytes(sig).unwrap_or_else(|| rt::panic_str("ERR_BAD_SIGNATURE_LENGTH"));
-        let key = key32(&self.guardian);
-        require(rt::verify_ed25519(&signature, &digest, &key), "ERR_BAD_GUARDIAN_SIGNATURE");
-    }
-
-    fn enabled_token(&self, token: &AccountId) -> Option<TokenConfig> {
-        self.tokens.iter().find(|(id, c)| id == token && c.enabled).map(|(_, c)| *c)
-    }
-
-    fn take_nonce(&mut self, nonce: U64) {
-        require(nonce.0 == self.guardian_nonce, "ERR_GUARDIAN_NONCE");
-        self.guardian_nonce += 1;
-    }
-
-    fn apply_pending_limit(&mut self) -> u128 {
-        if let Some(p) = &self.pending_limit {
-            if now() >= p.effective_at_ns.0 {
-                self.daily_limit = p.new_limit.0;
-                self.pending_limit = None;
-            }
-        }
-        self.daily_limit
-    }
-
-    fn admit(&mut self, op: &Op, kind: OpKind, guardian_sig: Option<&Base64VecU8>) -> OpCallback {
-        let t = now();
-        let amount = op.amount.0;
-        require(op.kind == kind, "ERR_OP_KIND");
-        require(op.token != rt::current_account(), "ERR_TOKEN");
-        require(is_hex_id(&op.op_id), "ERR_OP_ID");
-        require(amount > 0, "ERR_ZERO_AMOUNT");
-        let token = self.enabled_token(&op.token);
-        let (counted_usd, decimals) = match token {
-            Some(cfg) => {
-                let usd = usd_units(amount, cfg.decimals).unwrap_or_else(|| rt::panic_str("ERR_AMOUNT_OVERFLOW"));
-                require(usd <= self.max_op_amount, "ERR_ABOVE_MAX_OP_AMOUNT");
-                (usd, cfg.decimals)
-            }
-            None => (0, 0),
-        };
-        require(op.expires_at_ns.0 > t, "ERR_OP_EXPIRED");
-        require(op.expires_at_ns.0 <= t + MAX_OP_TTL_NS, "ERR_OP_TTL");
-        require(op.memo.as_ref().is_none_or(|m| m.len() <= MAX_MEMO_LEN), "ERR_MEMO_TOO_LONG");
-        let id = op_key(&op.op_id);
-        require(!self.recent.iter().any(|r| r.id == id), "ERR_OP_REPLAY");
-        let hour = SpendWindow::hour_of(t);
-        self.window.roll(hour);
-        let limit = self.apply_pending_limit();
-        let over_limit = token.is_none() || self.window.spent().checked_add(counted_usd).is_none_or(|total| total > limit);
-        if over_limit {
-            let sig = guardian_sig.unwrap_or_else(|| rt::panic_str("ERR_GUARDIAN_REQUIRED"));
-            self.verify_guardian(Purpose::ExecuteOp, op, sig);
-        }
-        self.window.add(counted_usd);
-        self.recent.push(RecentOp { id, expires_s: op.expires_at_ns.0.div_ceil(SEC_NS), status: OpStatus::Pending, cosigned: over_limit });
-        emit("op_submitted", &event_obj(|w| {
-            w.key("op_id").str(&op.op_id).key("kind").str(kind.name()).account("token", &op.token);
-            w.account("receiver", &op.receiver).u128("amount", amount).u128("usd", counted_usd).key("cosigned").bool(over_limit);
-        }));
-        OpCallback {
-            op_id: op.op_id.clone(),
-            kind,
-            token: op.token.clone(),
-            amount,
-            counted_usd,
-            decimals,
-            spent_hour: hour,
-            cosigned: over_limit,
-        }
-    }
-
-    fn prune(&mut self) {
-        let t = now();
-        self.recent.retain(|r| r.status == OpStatus::Pending || r.expires_s.saturating_mul(SEC_NS) > t);
+    pub fn on_release(&mut self, hash: &[u8]) -> Promise {
+        require(rt::results_count() == 1, "ERR_NOT_A_CALLBACK");
+        require(rt::result_bounded(0, 8).as_deref() == Ok(b"true"), "ERR_NOT_A_RELEASE");
+        let ready = self.ready_upgrade();
+        require(ready == hash, "ERR_NO_UPGRADE");
+        self.upgrade = None;
+        emit("upgrade_started", "{}");
+        Promise::new(&rt::current_account()).use_global(&ready).call("migrate", b"", 0, GAS_MIGRATE)
     }
 
     pub fn encode(&self) -> Vec<u8> {
         let mut w = BorshWriter::new();
-        w.var(self.tokens.len() as u128);
-        for (id, cfg) in &self.tokens {
-            w.short(id.as_str()).u8(cfg.decimals).u8(cfg.enabled as u8);
+        w.u8(self.tokens.len() as u8);
+        for (id, d) in &self.tokens {
+            w.short(id.as_str()).u8(*d);
         }
-        w.short(self.pay_contract.as_str()).short(&self.network_id).raw(&key32(&self.guardian)).var(self.guardian_nonce as u128);
-        w.var(self.devices.len() as u128);
-        for d in &self.devices {
-            w.raw(&key32(d));
+        w.short(self.pay_contract.as_str()).short(self.intents.as_str()).short(self.governance.as_str());
+        w.short(&self.network_id).short(&self.rp_id).raw(&self.guardian).raw(&self.desks);
+        write_opt_key(&mut w, &self.recovery_key);
+        w.var(self.nonce as u128).u8(self.passkeys.len() as u8);
+        for k in &self.passkeys {
+            w.raw(k);
         }
-        w.var(self.daily_limit).var(self.max_op_amount);
-        match &self.pending_limit {
-            Some(p) => w.u8(1).var(p.new_limit.0).var(p.effective_at_ns.0 as u128),
+        write_limits(&mut w, &self.limits);
+        match &self.pending_limits {
+            Some((l, at)) => {
+                write_limits(w.u8(1), l);
+                w.u64(*at)
+            }
             None => w.u8(0),
         };
-        w.var(self.window.hour.0 as u128).var(self.window.entries.len() as u128);
+        w.var(self.window.hour.0 as u128).u8(self.window.entries.len() as u8);
         for (h, a) in &self.window.entries {
             w.var(*h as u128).var(*a);
         }
-        w.var(self.recent.len() as u128);
+        w.u8(self.recent.len() as u8);
         for r in &self.recent {
             w.raw(&r.id).var(r.expires_s as u128).u8(r.status as u8 | (r.cosigned as u8) << 2);
         }
-        w.var(self.frozen_until_ns as u128).var(self.last_freeze_start_ns as u128);
+        w.var(self.frozen_until_ns as u128).var(self.last_freeze_ns as u128).var(self.last_dispute_ns as u128);
         match &self.recovery {
-            Some(r) => w.u8(1).raw(&key32(&r.new_key)).var(r.executable_at_ns.0 as u128),
+            Some(r) => w.u8(1).raw(&r.new_key).u64(r.at_ns).u8(r.repeat as u8),
             None => w.u8(0),
         };
-        match &self.guardian_change {
-            Some(g) => w.u8(1).raw(&key32(&g.new_guardian)).var(g.effective_at_ns.0 as u128),
-            None => w.u8(0),
-        };
+        write_timed(&mut w, &self.guardian_change);
+        write_timed(&mut w, &self.upgrade);
         w.0
     }
 
-    pub fn decode(b: &[u8]) -> Option<Self> {
-        let mut r = ByteReader::new(b);
-        let count = r.var()? as usize;
-        let mut tokens = Vec::with_capacity(count);
-        for _ in 0..count {
-            let id = AccountId::from_trusted(r.short()?);
-            tokens.push((id, TokenConfig { decimals: r.u8()?, enabled: r.bool()? }));
-        }
-        let pay_contract = AccountId::from_trusted(r.short()?);
-        let network_id = r.short()?;
-        let guardian = PublicKey::ed25519(r.arr32()?);
-        let guardian_nonce = r.var64()?;
-        let count = r.var()? as usize;
-        let mut devices = Vec::with_capacity(count);
-        for _ in 0..count {
-            devices.push(PublicKey::ed25519(r.arr32()?));
-        }
-        let daily_limit = r.var()?;
-        let max_op_amount = r.var()?;
-        let pending_limit = match r.u8()? {
-            0 => None,
-            _ => Some(PendingLimit { new_limit: U128(r.var()?), effective_at_ns: U64(r.var64()?) }),
+    pub fn decode(b: &[u8]) -> Self {
+        let mut r = StateReader::new(b);
+        let account = |r: &mut StateReader| AccountId::from_trusted(r.short());
+        let v = Self {
+            tokens: r.list(|r| (account(r), r.u8())),
+            pay_contract: account(&mut r),
+            intents: account(&mut r),
+            governance: account(&mut r),
+            network_id: r.short(),
+            rp_id: r.short(),
+            guardian: r.array(),
+            desks: r.array(),
+            recovery_key: r.opt(|r| r.array()),
+            nonce: r.var64(),
+            passkeys: r.list(|r| r.array()),
+            limits: read_limits(&mut r),
+            pending_limits: r.opt(|r| (read_limits(r), r.u64())),
+            window: SpendWindow { hour: U64(r.var64()), entries: r.list(|r| (r.var64(), r.var())) },
+            recent: r.list(|r| {
+                let (id, expires_s, flags) = (r.array(), r.var64(), r.u8());
+                let status = match flags & 3 {
+                    0 => OpStatus::Pending,
+                    1 => OpStatus::Done,
+                    _ => OpStatus::Failed,
+                };
+                RecentOp { id, expires_s, status, cosigned: flags & 4 != 0 }
+            }),
+            frozen_until_ns: r.var64(),
+            last_freeze_ns: r.var64(),
+            last_dispute_ns: r.var64(),
+            recovery: r.opt(|r| Recovery { new_key: r.array(), at_ns: r.u64(), repeat: r.flag() }),
+            guardian_change: r.opt(|r| (r.array(), r.u64())),
+            upgrade: r.opt(|r| (r.array(), r.u64())),
         };
-        let hour = U64(r.var64()?);
-        let count = r.var()? as usize;
-        let mut entries = Vec::with_capacity(count);
-        for _ in 0..count {
-            entries.push((r.var64()?, r.var()?));
-        }
-        let count = r.var()? as usize;
-        let mut recent = Vec::with_capacity(count);
-        for _ in 0..count {
-            let id: [u8; 16] = r.take(16)?.try_into().ok()?;
-            let expires_s = r.var64()?;
-            let flags = r.u8()?;
-            let status = match flags & 3 {
-                0 => OpStatus::Pending,
-                1 => OpStatus::Done,
-                2 => OpStatus::Failed,
-                _ => return None,
+        r.finish();
+        v
+    }
+
+    pub fn to_json(&self) -> String {
+        let ed = |k: &[u8; 32]| PublicKey::ed25519(*k).to_string_repr();
+        let time = |w: &mut Writer, k: &str, v: Option<u64>| {
+            w.key(k);
+            match v {
+                Some(t) => w.quoted(t as u128),
+                None => w.null(),
             };
-            recent.push(RecentOp { id, expires_s, status, cosigned: flags & 4 != 0 });
-        }
-        let frozen_until_ns = r.var64()?;
-        let last_freeze_start_ns = r.var64()?;
-        let recovery = match r.u8()? {
-            0 => None,
-            _ => Some(Recovery { new_key: PublicKey::ed25519(r.arr32()?), executable_at_ns: U64(r.var64()?) }),
         };
-        let guardian_change = match r.u8()? {
-            0 => None,
-            _ => Some(GuardianChange { new_guardian: PublicKey::ed25519(r.arr32()?), effective_at_ns: U64(r.var64()?) }),
-        };
-        if !r.done() {
-            return None;
-        }
-        Some(Self {
-            tokens,
-            pay_contract,
-            network_id,
-            guardian,
-            guardian_nonce,
-            devices,
-            daily_limit,
-            max_op_amount,
-            pending_limit,
-            window: SpendWindow { entries, hour },
-            recent,
-            frozen_until_ns,
-            last_freeze_start_ns,
-            recovery,
-            guardian_change,
+        object(|w| {
+            w.key("version").uint(2).key("tokens").raw("[");
+            for (t, d) in &self.tokens {
+                w.item().raw("{").account("token", t).key("decimals").uint(*d as u128).raw("}");
+            }
+            w.raw("]").account("pay_contract", &self.pay_contract).account("intents", &self.intents).account("governance", &self.governance);
+            w.key("network_id").str(&self.network_id).key("rp_id").str(&self.rp_id);
+            w.key("guardian").str(&ed(&self.guardian)).key("desks").str(&hex_encode(&self.desks)).key("recovery_key");
+            match &self.recovery_key {
+                Some(k) => w.str(&ed(k)),
+                None => w.null(),
+            };
+            w.u128("nonce", self.nonce as u128).key("passkeys").raw("[");
+            for p in &self.passkeys {
+                w.item().str(&b64_encode(p));
+            }
+            w.raw("]").u128("daily_limit", self.limits.daily).key("max_op_amount");
+            match self.limits.max_op {
+                Some(m) => w.quoted(m),
+                None => w.null(),
+            };
+            let mut window = self.window.clone();
+            window.roll(SpendWindow::hour_of(rt::now()));
+            w.u128("spent_24h", window.spent()).u128("frozen_until_ns", self.frozen_until_ns as u128);
+            time(w, "limits_at_ns", self.pending_limits.as_ref().map(|p| p.1));
+            time(w, "recovery_at_ns", self.recovery.as_ref().map(|r| r.at_ns));
+            w.key("recovery_passkey");
+            match &self.recovery {
+                Some(r) => w.str(&b64_encode(&r.new_key)),
+                None => w.null(),
+            };
+            time(w, "guardian_change_at_ns", self.guardian_change.map(|g| g.1));
+            time(w, "upgrade_at_ns", self.upgrade.map(|u| u.1));
         })
     }
 }
 
-fn parse_used(bytes: &[u8]) -> Option<u128> {
-    let mut r = Reader::new(bytes);
-    let v = r.u128_str().ok()?;
-    r.end().ok()?;
-    Some(v.0)
-}
-
-fn add_device_key(promise: Promise, key: &PublicKey) -> Promise {
-    promise.add_key(key, DEVICE_ALLOWANCE, &rt::current_account(), DEVICE_METHODS)
-}
-
-fn encode_keys(devices: &[PublicKey], recovery: &Option<Recovery>) -> Vec<u8> {
-    let mut w = BorshWriter::new();
-    w.var(devices.len() as u128);
-    for d in devices {
-        w.raw(&key32(d));
-    }
-    match recovery {
-        Some(r) => w.u8(1).raw(&key32(&r.new_key)).u64(r.executable_at_ns.0),
-        None => w.u8(0),
-    };
-    w.0
-}
-
-pub fn decode_keys(b: &[u8]) -> Option<(Vec<PublicKey>, Option<Recovery>)> {
-    let mut r = ByteReader::new(b);
-    let count = r.var()? as usize;
-    let mut devices = Vec::with_capacity(count);
-    for _ in 0..count {
-        devices.push(PublicKey::ed25519(r.arr32()?));
-    }
-    let recovery = match r.u8()? {
-        0 => None,
-        _ => Some(Recovery { new_key: PublicKey::ed25519(r.arr32()?), executable_at_ns: U64(r.u64()?) }),
-    };
-    r.done().then_some((devices, recovery))
-}
-
 fn load() -> ObibaAccount {
     let bytes = rt::read(STATE_KEY).unwrap_or_else(|| rt::panic_str("The contract is not initialized"));
-    ObibaAccount::decode(&bytes).unwrap_or_else(|| rt::panic_str("ERR_STATE"))
+    ObibaAccount::decode(&bytes)
 }
 
 fn save(c: &ObibaAccount) {
     rt::write(STATE_KEY, &c.encode());
 }
 
-fn args<T>(f: impl FnOnce(&mut Reader) -> R<T>) -> T {
-    let input = rt::input_bytes();
-    let mut r = Reader::new(&input);
-    f(&mut r).and_then(|v| r.end().map(|_| v)).unwrap_or_else(|_| rt::bad_args())
-}
-
-fn mutate<T>(method: &str, f: impl FnOnce(&mut ObibaAccount) -> T) -> T {
-    rt::assert_no_deposit(method);
+fn mutate<T>(f: impl FnOnce(&mut ObibaAccount) -> T) -> T {
+    rt::assert_no_deposit("account");
     let mut c = load();
     let out = f(&mut c);
     save(&c);
     out
 }
 
-fn guardian_args(r: &mut Reader, extra: &str, mut on_extra: impl FnMut(&mut Reader) -> R<bool>) -> R<(Base64VecU8, U64)> {
-    let (mut sig, mut nonce) = (None, None);
-    r.object(|r, k| match k {
-        "guardian_sig" => set(&mut sig, r.base64()),
-        "guardian_nonce" => set(&mut nonce, r.u64_str()),
-        k if k == extra => on_extra(r),
-        _ => Ok(false),
-    })?;
-    Ok((sig.ok_or(())?, nonce.ok_or(())?))
-}
-
-fn key_and_guardian(field: &str) -> (PublicKey, Base64VecU8, U64) {
-    args(|r| {
-        let mut key = None;
-        let (sig, nonce) = guardian_args(r, field, |r| set(&mut key, r.public_key()))?;
-        Ok((key.ok_or(())?, sig, nonce))
-    })
-}
-
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub extern "C-unwind" fn new() {
     rt::assert_no_deposit("new");
     require(!rt::has(STATE_KEY), "The contract has already been initialized");
-    let (tokens, pay, network, guardian, device, daily, max_op) = args(|r| {
-        let (mut tokens, mut pay, mut network, mut guardian, mut device, mut daily, mut max_op) = (None, None, None, None, None, None, None);
+    let c = args(|r| {
+        let (mut tokens, mut pay, mut intents, mut governance, mut network, mut rp) = (None, None, None, None, None, None);
+        let (mut guardian, mut desks, mut passkey, mut daily) = (None, None, None, None);
         r.object(|r, k| match k {
             "tokens" => {
                 let mut list = Vec::new();
@@ -892,206 +844,168 @@ pub extern "C-unwind" fn new() {
                     let (mut token, mut decimals) = (None, None);
                     r.object(|r, k| match k {
                         "token" => set(&mut token, r.account()),
-                        "decimals" => set(&mut decimals, r.uint(u8::MAX as u128).map(|v| v as u8)),
+                        "decimals" => set(&mut decimals, r.uint(MAX_TOKEN_DECIMALS as u128).map(|v| v as u8)),
                         _ => Ok(false),
                     })?;
-                    list.push(TokenInit { token: token.ok_or(())?, decimals: decimals.ok_or(())? });
+                    list.push((token.ok_or(())?, decimals.ok_or(())?));
                     Ok(())
                 });
                 set(&mut tokens, res.map(|_| list))
             }
             "pay_contract" => set(&mut pay, r.account()),
+            "intents" => set(&mut intents, r.account()),
+            "governance" => set(&mut governance, r.account()),
             "network_id" => set(&mut network, r.string()),
-            "guardian" => set(&mut guardian, r.public_key()),
-            "device" => set(&mut device, r.public_key()),
+            "rp_id" => set(&mut rp, r.string()),
+            "guardian" => set(&mut guardian, read_ed25519(r)),
+            "desks" => set(&mut desks, read_keys(r)),
+            "passkey" => set(&mut passkey, read_key(r)),
             "daily_limit" => set(&mut daily, r.u128_str()),
-            "max_op_amount" => set(&mut max_op, r.u128_str()),
             _ => Ok(false),
         })?;
-        Ok((tokens.ok_or(())?, pay.ok_or(())?, network.ok_or(())?, guardian.ok_or(())?, device.ok_or(())?, daily.ok_or(())?, max_op.ok_or(())?))
+        let (guardian, desks) = (guardian.ok_or(())?, desks.ok_or(())?);
+        assert_independent(&desks, &[guardian]);
+        Ok(ObibaAccount {
+            tokens: tokens.ok_or(())?,
+            pay_contract: pay.ok_or(())?,
+            intents: intents.ok_or(())?,
+            governance: governance.ok_or(())?,
+            network_id: network.ok_or(())?,
+            rp_id: rp.ok_or(())?,
+            guardian,
+            desks: set_hash(&desks),
+            recovery_key: None,
+            nonce: 0,
+            passkeys: alloc::vec![passkey.ok_or(())?],
+            limits: Limits { daily: daily.ok_or(())?.0, max_op: None },
+            pending_limits: None,
+            window: SpendWindow::default(),
+            recent: Vec::new(),
+            frozen_until_ns: 0,
+            last_freeze_ns: 0,
+            recovery: None,
+            last_dispute_ns: 0,
+            guardian_change: None,
+            upgrade: None,
+        })
     });
-    save(&ObibaAccount::new(tokens, pay, network, guardian, device, daily, max_op));
+    save(&c.check());
+}
+
+struct Signed<T> {
+    value: Option<T>,
+    approval: Option<Assertion>,
+    proofs: Proofs,
+    invoice: Option<SignedInvoice>,
+}
+
+fn signed<T>(field: &str, f: impl Fn(&mut Reader) -> R<T>) -> Signed<T> {
+    args(|r| {
+        let (mut value, mut approval, mut proofs, mut invoice) = (None, None, None, None);
+        r.object(|r, k| match k {
+            "approval" => set(&mut approval, Assertion::read(r)),
+            "proofs" => set(&mut proofs, Proofs::read(r)),
+            "invoice" => set(&mut invoice, SignedInvoice::read(r)),
+            k if k == field => set(&mut value, f(r)),
+            _ => Ok(false),
+        })?;
+        Ok(Signed { value, approval, proofs: proofs.unwrap_or_default(), invoice })
+    })
+}
+
+fn need<T>(v: Option<T>) -> T {
+    v.unwrap_or_else(|| rt::bad_args())
 }
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub extern "C-unwind" fn execute() {
-    let (op, sig) = args(|r| {
-        let (mut op, mut sig) = (None, None);
-        r.object(|r, k| match k {
-            "op" => set(&mut op, Op::read(r)),
-            "guardian_sig" => set_opt(&mut sig, r.opt(|r| r.base64())),
-            _ => Ok(false),
-        })?;
-        Ok((op.ok_or(())?, sig.flatten()))
-    });
-    mutate("execute", |c| c.execute(op, sig)).as_return();
-}
-
-#[cfg_attr(target_arch = "wasm32", no_mangle)]
-pub extern "C-unwind" fn pay_invoice() {
-    let (op, invoice, sig) = args(|r| {
-        let (mut op, mut invoice, mut sig) = (None, None, None);
-        r.object(|r, k| match k {
-            "op" => set(&mut op, Op::read(r)),
-            "invoice" => set(&mut invoice, SignedInvoice::read(r)),
-            "guardian_sig" => set_opt(&mut sig, r.opt(|r| r.base64())),
-            _ => Ok(false),
-        })?;
-        Ok((op.ok_or(())?, invoice.ok_or(())?, sig.flatten()))
-    });
-    mutate("pay_invoice", |c| c.pay_invoice(op, invoice, sig)).as_return();
+    let s = signed("op", Op::read);
+    mutate(|c| c.execute(need(s.value), s.invoice, need(s.approval), s.proofs)).as_return();
 }
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub extern "C-unwind" fn on_op_result() {
     rt::assert_private("on_op_result");
-    let cb = OpCallback::decode(&rt::input_bytes()).unwrap_or_else(|| rt::bad_args());
-    mutate("on_op_result", |c| c.on_op_result(cb));
+    let cb = OpCallback::decode(&rt::input_bytes());
+    mutate(|c| c.on_op_result(cb));
 }
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
-pub extern "C-unwind" fn set_limit() {
-    let (limit, sig, nonce) = args(|r| {
-        let (mut limit, mut sig, mut nonce) = (None, None, None);
-        r.object(|r, k| match k {
-            "new_limit" => set(&mut limit, r.u128_str()),
-            "guardian_sig" => set_opt(&mut sig, r.opt(|r| r.base64())),
-            "guardian_nonce" => set_opt(&mut nonce, r.opt(|r| r.u64_str())),
-            _ => Ok(false),
-        })?;
-        Ok((limit.ok_or(())?, sig.flatten(), nonce.flatten()))
-    });
-    mutate("set_limit", |c| c.set_limit(limit, sig, nonce));
+pub extern "C-unwind" fn change() {
+    let s = signed("change", Change::read);
+    mutate(|c| c.change(need(s.value), need(s.approval), s.proofs));
 }
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
-pub extern "C-unwind" fn add_device() {
-    let (key, sig, nonce) = key_and_guardian("public_key");
-    mutate("add_device", |c| c.add_device(key, sig, nonce)).as_return();
-}
-
-#[cfg_attr(target_arch = "wasm32", no_mangle)]
-pub extern "C-unwind" fn remove_device() {
-    let (key, sig, nonce) = key_and_guardian("public_key");
-    mutate("remove_device", |c| c.remove_device(key, sig, nonce)).as_return();
-}
-
-#[cfg_attr(target_arch = "wasm32", no_mangle)]
-pub extern "C-unwind" fn begin_recovery() {
-    let (key, sig, nonce) = key_and_guardian("new_key");
-    mutate("begin_recovery", |c| c.begin_recovery(key, sig, nonce));
-}
-
-#[cfg_attr(target_arch = "wasm32", no_mangle)]
-pub extern "C-unwind" fn cancel_recovery() {
-    mutate("cancel_recovery", |c| c.cancel_recovery());
-}
-
-#[cfg_attr(target_arch = "wasm32", no_mangle)]
-pub extern "C-unwind" fn complete_recovery() {
-    mutate("complete_recovery", |c| c.complete_recovery()).as_return();
-}
-
-#[cfg_attr(target_arch = "wasm32", no_mangle)]
-pub extern "C-unwind" fn on_keys_result() {
-    rt::assert_private("on_keys_result");
-    let (devices, recovery) = decode_keys(&rt::input_bytes()).unwrap_or_else(|| rt::bad_args());
-    mutate("on_keys_result", |c| c.on_keys_result(devices, recovery));
+pub extern "C-unwind" fn veto() {
+    let s = signed("", |_| Err::<(), ()>(()));
+    mutate(|c| c.veto(s.proofs));
 }
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub extern "C-unwind" fn freeze() {
-    let (until, sig, nonce) = args(|r| {
-        let mut until = None;
-        let (sig, nonce) = guardian_args(r, "until_ns", |r| set(&mut until, r.u64_str()))?;
-        Ok((until.ok_or(())?, sig, nonce))
-    });
-    mutate("freeze", |c| c.freeze(until, sig, nonce));
+    let s = signed("until_ns", |r| r.u64_str());
+    mutate(|c| c.freeze(need(s.value).0, s.proofs));
 }
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
-pub extern "C-unwind" fn unfreeze() {
-    let (sig, nonce) = args(|r| guardian_args(r, "", |_| Ok(false)));
-    mutate("unfreeze", |c| c.unfreeze(sig, nonce));
+pub extern "C-unwind" fn begin_recovery() {
+    let s = signed("new_key", read_key);
+    mutate(|c| c.begin_recovery(need(s.value), s.proofs));
 }
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
-pub extern "C-unwind" fn rotate_guardian() {
-    let (key, sig, nonce) = key_and_guardian("new_guardian");
-    mutate("rotate_guardian", |c| c.rotate_guardian(key, sig, nonce));
+pub extern "C-unwind" fn cancel_recovery() {
+    let s = signed("", |_| Err::<(), ()>(()));
+    mutate(|c| c.cancel_recovery(s.approval, s.proofs));
 }
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
-pub extern "C-unwind" fn propose_guardian() {
-    let key = args(|r| {
-        let mut key = None;
-        r.object(|r, k| match k {
-            "new_guardian" => set(&mut key, r.public_key()),
-            _ => Ok(false),
-        })?;
-        key.ok_or(())
-    });
-    mutate("propose_guardian", |c| c.propose_guardian(key));
-}
-
-#[cfg_attr(target_arch = "wasm32", no_mangle)]
-pub extern "C-unwind" fn veto_guardian_change() {
-    let (sig, nonce) = args(|r| guardian_args(r, "", |_| Ok(false)));
-    mutate("veto_guardian_change", |c| c.veto_guardian_change(sig, nonce));
+pub extern "C-unwind" fn complete_recovery() {
+    mutate(|c| c.complete_recovery());
 }
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub extern "C-unwind" fn apply_guardian_change() {
-    mutate("apply_guardian_change", |c| c.apply_guardian_change());
+    mutate(|c| c.apply_guardian_change());
 }
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
-pub extern "C-unwind" fn add_token() {
-    let (token, decimals, sig, nonce) = args(|r| {
-        let (mut token, mut decimals, mut sig, mut nonce) = (None, None, None, None);
-        r.object(|r, k| match k {
-            "token" => set(&mut token, r.account()),
-            "decimals" => set(&mut decimals, r.uint(u8::MAX as u128).map(|v| v as u8)),
-            "guardian_sig" => set(&mut sig, r.base64()),
-            "guardian_nonce" => set(&mut nonce, r.u64_str()),
-            _ => Ok(false),
-        })?;
-        Ok((token.ok_or(())?, decimals.ok_or(())?, sig.ok_or(())?, nonce.ok_or(())?))
-    });
-    mutate("add_token", |c| c.add_token(token, decimals, sig, nonce));
+pub extern "C-unwind" fn apply_upgrade() {
+    rt::assert_no_deposit("apply_upgrade");
+    load().apply_upgrade().as_return();
 }
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
-pub extern "C-unwind" fn disable_token() {
-    let token = args(|r| {
-        let mut token = None;
-        r.object(|r, k| match k {
-            "token" => set(&mut token, r.account()),
-            _ => Ok(false),
-        })?;
-        token.ok_or(())
-    });
-    mutate("disable_token", |c| c.disable_token(token));
+pub extern "C-unwind" fn on_release() {
+    rt::assert_private("on_release");
+    let hash = rt::input_bytes();
+    mutate(|c| c.on_release(&hash)).as_return();
+}
+
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
+pub extern "C-unwind" fn migrate() {
+    rt::assert_private("migrate");
+    load();
+    emit("code_upgraded", "{}");
 }
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub extern "C-unwind" fn get_policy() {
-    rt::ret(load().get_policy().to_json().as_bytes());
+    rt::ret(load().to_json().as_bytes());
 }
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub extern "C-unwind" fn get_op() {
-    let op_id = args(|r| {
-        let mut id = None;
-        r.object(|r, k| match k {
-            "op_id" => set(&mut id, r.string()),
-            _ => Ok(false),
-        })?;
-        id.ok_or(())
-    });
-    let out = match load().get_op(op_id) {
-        Some(v) => event_obj(|w| {
-            w.key("status").str(v.status.name()).key("cosigned").bool(v.cosigned);
+    let id = op_key(&one("op_id", |r| r.string()));
+    let out = match load().recent.iter().find(|r| r.id == id) {
+        Some(r) => object(|w| {
+            w.key("status").str(match r.status {
+                OpStatus::Pending => "Pending",
+                OpStatus::Done => "Done",
+                OpStatus::Failed => "Failed",
+            });
+            w.key("cosigned").bool(r.cosigned);
         }),
         None => String::from("null"),
     };

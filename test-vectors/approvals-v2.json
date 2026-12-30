@@ -1,0 +1,541 @@
+{
+  "network_id": "mainnet",
+  "account": "u-7k3x9q2m4p.obiba.near",
+  "pay_contract": "pay.obiba.near",
+  "payments": [
+    {
+      "name": "transfer",
+      "op": {
+        "op_id": "0192f5c3a1b27c4d8e9f00112233aabb",
+        "kind": "Transfer",
+        "token": "17208628f84f5d6ad33f0da3bbbeb27ffcb398eac501a31bd6ad2011e36133a1",
+        "receiver": "alice.near",
+        "amount": "12345678",
+        "expires_at_ns": "1800000600000000000",
+        "memo": null
+      },
+      "invoice": null,
+      "digest": "5d50256f67a412a3fa5ad13285b3d76fefa907f1eb71197d53282f5c081be49c"
+    },
+    {
+      "name": "transfer_with_memo",
+      "op": {
+        "op_id": "0192f5c3a1b27c4d8e9f00112233aabb",
+        "kind": "Transfer",
+        "token": "17208628f84f5d6ad33f0da3bbbeb27ffcb398eac501a31bd6ad2011e36133a1",
+        "receiver": "alice.near",
+        "amount": "12345678",
+        "expires_at_ns": "1800000600000000000",
+        "memo": "Akwaaba ₵"
+      },
+      "invoice": null,
+      "digest": "c039567d76d1763ae66837ebd1a34f23c4dceb2fa131f4536f0bc0b53415916f"
+    },
+    {
+      "name": "deposit",
+      "op": {
+        "op_id": "0192f5c3a1b27c4d8e9f00112233aabb",
+        "kind": "Deposit",
+        "token": "17208628f84f5d6ad33f0da3bbbeb27ffcb398eac501a31bd6ad2011e36133a1",
+        "receiver": "intents.near",
+        "amount": "12345678",
+        "expires_at_ns": "1800000600000000000",
+        "memo": "abababababababababababababababababababababababababababababababab"
+      },
+      "invoice": null,
+      "digest": "dafb20d3e62f884f4a12147569936e8cc3d034b3fd2bdff16982acc54251aadf"
+    },
+    {
+      "name": "invoice",
+      "op": {
+        "op_id": "0192f5c3a1b27c4d8e9f00112233aabb",
+        "kind": "PayInvoice",
+        "token": "17208628f84f5d6ad33f0da3bbbeb27ffcb398eac501a31bd6ad2011e36133a1",
+        "receiver": "pay.obiba.near",
+        "amount": "12345678",
+        "expires_at_ns": "1800000600000000000",
+        "memo": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "invoice": {
+        "invoice": {
+          "invoice_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "merchant": "cafe0000000000000000000000000001",
+          "token": "17208628f84f5d6ad33f0da3bbbeb27ffcb398eac501a31bd6ad2011e36133a1",
+          "amount": "12345678",
+          "fee_bps": 100,
+          "expires_at_ns": "1800000900000000000",
+          "reference": "Order 7",
+          "payer": null
+        },
+        "signature": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBw=="
+      },
+      "digest": "a19b07f2238d96478a466fdd0679761361308b00f5b2b6523aea4ae0d6f04f7f"
+    },
+    {
+      "name": "invoice_for_one_payer",
+      "op": {
+        "op_id": "0192f5c3a1b27c4d8e9f00112233aabb",
+        "kind": "PayInvoice",
+        "token": "17208628f84f5d6ad33f0da3bbbeb27ffcb398eac501a31bd6ad2011e36133a1",
+        "receiver": "pay.obiba.near",
+        "amount": "12345678",
+        "expires_at_ns": "1800000600000000000",
+        "memo": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "invoice": {
+        "invoice": {
+          "invoice_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "merchant": "cafe0000000000000000000000000001",
+          "token": "17208628f84f5d6ad33f0da3bbbeb27ffcb398eac501a31bd6ad2011e36133a1",
+          "amount": "12345678",
+          "fee_bps": 100,
+          "expires_at_ns": "1800000900000000000",
+          "reference": "Order 7",
+          "payer": "u-7k3x9q2m4p.obiba.near"
+        },
+        "signature": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBw=="
+      },
+      "digest": "9f85a85b81d7e38276a7b1d8dea55f45e5c1dbce0051be45476d16b1b9e18aa4"
+    }
+  ],
+  "changes": [
+    {
+      "nonce": "3",
+      "change": {
+        "type": "limits",
+        "daily_limit": "500000000",
+        "max_op_amount": null
+      },
+      "digest": "fde1965ed91dcbe893b12f6b4916a4be4fd65bb44ffc5d0eb21c798ba06b21bc"
+    },
+    {
+      "nonce": "8589934595",
+      "change": {
+        "type": "limits",
+        "daily_limit": "0",
+        "max_op_amount": "250000000"
+      },
+      "digest": "a69ab871dfddf67c6d63d138769f3240b0ad31098a1c1fd8b54d4b1a9d8db003"
+    },
+    {
+      "nonce": "17179869187",
+      "change": {
+        "type": "add_passkey",
+        "passkey": "AyCcMXtjeTXdPaHFT2NJXfsx+X0pPfCFcQMgWVyarLg/"
+      },
+      "digest": "74c92ce4d7644550bc5dc824e07a444beb2a78b858cdf0f4f9cf833c6510fe89"
+    },
+    {
+      "nonce": "25769803779",
+      "change": {
+        "type": "remove_passkey",
+        "passkey": "AyCcMXtjeTXdPaHFT2NJXfsx+X0pPfCFcQMgWVyarLg/"
+      },
+      "digest": "834569f146e3e1f5bf9002cc59927cd851797dbf49d3b60903c53f3af06d8066"
+    },
+    {
+      "nonce": "34359738371",
+      "change": {
+        "type": "add_token",
+        "token": "17208628f84f5d6ad33f0da3bbbeb27ffcb398eac501a31bd6ad2011e36133a1",
+        "decimals": 6
+      },
+      "digest": "d947b37b647b3d1b76454445f68796a23779d4e70c216691f5143a390baa4ea1"
+    },
+    {
+      "nonce": "42949672963",
+      "change": {
+        "type": "remove_token",
+        "token": "17208628f84f5d6ad33f0da3bbbeb27ffcb398eac501a31bd6ad2011e36133a1"
+      },
+      "digest": "74511ffb1c589ae8a6b9d5509d7fcfd35f1b8d64a89a98f67890a9926d9d222f"
+    },
+    {
+      "nonce": "51539607555",
+      "change": {
+        "type": "unfreeze"
+      },
+      "digest": "812369e8008ce3352c9d79983e0e44b8b5ff996052a10514c0e93e871f12df5b"
+    },
+    {
+      "nonce": "60129542147",
+      "change": {
+        "type": "set_guardian",
+        "public_key": "ed25519:8SFqwqnq4whPhs8icwHA2hQg3hUoN1qrCLK1SBx3WKwe"
+      },
+      "digest": "716af40464876556c502d8191b3173d1d4002481ef0478030bd0ba79fd4ed891"
+    },
+    {
+      "nonce": "68719476739",
+      "change": {
+        "type": "set_desks",
+        "public_keys": [
+          "ed25519:AKkzLhjhyFtM9j7WAhbaqYpFe49cXeJBg2kzLRC2PnNa",
+          "ed25519:2KW2XRd9kwqet15Aha2oK3tYvd3nWbTFH1MBiRAv1BE1"
+        ]
+      },
+      "digest": "946bf19432012c29530430ae8de587dbd781ee6c52ef7391436c4f8c2831a5e7"
+    },
+    {
+      "nonce": "77309411331",
+      "change": {
+        "type": "set_recovery_key",
+        "public_key": "ed25519:GmaDrppBC7P5ARKV8g3djiwP89vz1jLK23V2GBjuAEGB"
+      },
+      "digest": "64a6167fdce997052540677e9e8eb37a428ae47040dcd6db9dde298d501aa8ea"
+    },
+    {
+      "nonce": "85899345923",
+      "change": {
+        "type": "set_recovery_key",
+        "public_key": null
+      },
+      "digest": "5ed117f01db9ff52020b1cabc7de5ec3633da6d5318729ae9873bde5d4551096"
+    },
+    {
+      "nonce": "94489280515",
+      "change": {
+        "type": "upgrade",
+        "code_hash": "0909090909090909090909090909090909090909090909090909090909090909"
+      },
+      "digest": "a298bc22c3f1f30406e12851c28dd2a4826fff570bd91b11279c24fd8e1d23aa"
+    },
+    {
+      "nonce": "103079215107",
+      "change": {
+        "type": "cancel_pending"
+      },
+      "digest": "e3d9440fca20a7e7316176cf2675dc2c7c7b51c3324e272084096edfd583d40f"
+    }
+  ],
+  "recovery": {
+    "nonce": "8",
+    "new_key": "Az734yusG1Gn3MusNCMeLwR1cO6mqviykufH400tPRf1",
+    "begin": "4345f09c1d3c8a854cf37ef1e1a727579c97c1a7828cc3488855f7b586083c53",
+    "cancel": "8729bc9e8df4cf4ecf0172046f68a4de6bac2e48bdb477e5e1c7925d8f54e0a6"
+  },
+  "guardian": {
+    "nonce": "8",
+    "until_ns": "1800000000000000000",
+    "freeze": "4ece538ec0c16d643ff95f1b2654f121c17a0e5f198cb8d290b71392532ad8e2",
+    "veto": "cc16e8680e9c10bd8e849e359928150f1783a2cf32bfb830a8dd4eccf3962b36"
+  },
+  "treasury": {
+    "contract": "treasury.obiba.near",
+    "founder": "A6R3CEgBSvJDhKSERxOAiPMwviPmolQJU5xUUnumqmzg",
+    "salt": "01010101010101010101010101010101",
+    "business": "757967451b4a2a4869c6a3b202849a9d",
+    "orders": [
+      {
+        "order": {
+          "order_id": "02020202020202020202020202020202",
+          "token": "17208628f84f5d6ad33f0da3bbbeb27ffcb398eac501a31bd6ad2011e36133a1",
+          "root": "0303030303030303030303030303030303030303030303030303030303030303",
+          "line_count": 5,
+          "total": "15000000",
+          "route": "direct",
+          "accounts": [],
+          "first_at_ns": "1800000000000000000",
+          "min_interval_ns": "2592000000000000",
+          "max_runs": 2,
+          "end_at_ns": "1810000000000000000",
+          "policy_version": 4
+        },
+        "digest": "12deacf25a24fe2a1104929b0867088b5af0ad3b4a7df2e3ee8ef5262c4428b6"
+      },
+      {
+        "order": {
+          "order_id": "02020202020202020202020202020202",
+          "token": "17208628f84f5d6ad33f0da3bbbeb27ffcb398eac501a31bd6ad2011e36133a1",
+          "root": "0303030303030303030303030303030303030303030303030303030303030303",
+          "line_count": 5,
+          "total": "15000000",
+          "route": "intents",
+          "accounts": [
+            "abababababababababababababababababababababababababababababababab",
+            "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+          ],
+          "first_at_ns": "1800000000000000000",
+          "min_interval_ns": "2592000000000000",
+          "max_runs": 2,
+          "end_at_ns": "1810000000000000000",
+          "policy_version": 4
+        },
+        "digest": "b79b90f31aa899dc8f9a7a7a61eab284b142491a291d97725439facff103d14b"
+      }
+    ],
+    "actions": [
+      {
+        "nonce": "9",
+        "action": {
+          "type": "pause_order",
+          "order_id": "02020202020202020202020202020202"
+        },
+        "digest": "3f28d61f88544146194a7c8e1f6db405c8fc29848ef51d7d8c45f028bb20504a"
+      },
+      {
+        "nonce": "9",
+        "action": {
+          "type": "cancel_order",
+          "order_id": "02020202020202020202020202020202"
+        },
+        "digest": "77bc90b40b7a07ff7655bf3da6998d3f4925f5013d0974d4c3100fec76b3cae2"
+      },
+      {
+        "nonce": "9",
+        "action": {
+          "type": "resume_order",
+          "order_id": "02020202020202020202020202020202"
+        },
+        "digest": "79e9c9a26fdd47efd1e0f0ed95ae94ccd8287d293128cbac27f64b1c67168f80"
+      },
+      {
+        "nonce": "9",
+        "action": {
+          "type": "set_policy",
+          "members": [
+            {
+              "key": "A6R3CEgBSvJDhKSERxOAiPMwviPmolQJU5xUUnumqmzg",
+              "roles": 3
+            },
+            {
+              "key": "A/5TuOQXKatS3rRc7goOJ8p3HFkQ2ZDm39r4CL8rl/3b",
+              "roles": 1
+            }
+          ],
+          "threshold": 2
+        },
+        "digest": "104c1d4075adec25f0a7a71df71d7a222b0ab968cc6afa83952559be46f870b6"
+      },
+      {
+        "nonce": "9",
+        "action": {
+          "type": "dispute_recovery"
+        },
+        "digest": "4754872da6abd27214da9ce4006f7b3f60cac531da9f196c2055a188ac453a25"
+      }
+    ],
+    "recovery": {
+      "old_key": "A6R3CEgBSvJDhKSERxOAiPMwviPmolQJU5xUUnumqmzg",
+      "new_key": "A/KQEp7o3hrmVpabSMHjg+k81FfyRpHO2kfNTGeAxDKS",
+      "cases": [
+        {
+          "nonce": "9",
+          "cancel": false,
+          "digest": "d2542a6efedbce36251d90fc4d0bffce4108d4769bb4e89de1e8e1e36c0921aa"
+        },
+        {
+          "nonce": "9",
+          "cancel": true,
+          "digest": "6deaf4d74738eb038e61aea4a8486e1da14bda87cef90d98bd4979cff74702e7"
+        }
+      ]
+    },
+    "lists": [
+      {
+        "root": "3ed5d2e673935b1ecaaa206cd25683bfb98c0087d8f5c9545c808363329d8d9b",
+        "lines": [
+          {
+            "index": 0,
+            "receiver": "staff-0.near",
+            "amount": "1000000",
+            "path": []
+          }
+        ]
+      },
+      {
+        "root": "a0ec232cc8c1c08cb791cb1fb29e659b1aae4b3e3563b18aa81e1c9da7a66524",
+        "lines": [
+          {
+            "index": 0,
+            "receiver": "staff-0.near",
+            "amount": "1000000",
+            "path": [
+              "0b813fa783053e7d428963742a58bae175de35a1b3af262e6b6bfcef7528729e"
+            ]
+          },
+          {
+            "index": 1,
+            "receiver": "staff-1.near",
+            "amount": "1000001",
+            "path": [
+              "3ed5d2e673935b1ecaaa206cd25683bfb98c0087d8f5c9545c808363329d8d9b"
+            ]
+          }
+        ]
+      },
+      {
+        "root": "af1e590800dcf61a4c4fbf48f833088b1c71da1a3c91a7fb89c6a837fa7df5b7",
+        "lines": [
+          {
+            "index": 0,
+            "receiver": "staff-0.near",
+            "amount": "1000000",
+            "path": [
+              "0b813fa783053e7d428963742a58bae175de35a1b3af262e6b6bfcef7528729e",
+              "db9ea33da3fad3910490fcd1e0d7a9e6b8b20a0f75ab5dceb240d18d49112ec7"
+            ]
+          },
+          {
+            "index": 1,
+            "receiver": "staff-1.near",
+            "amount": "1000001",
+            "path": [
+              "3ed5d2e673935b1ecaaa206cd25683bfb98c0087d8f5c9545c808363329d8d9b",
+              "db9ea33da3fad3910490fcd1e0d7a9e6b8b20a0f75ab5dceb240d18d49112ec7"
+            ]
+          },
+          {
+            "index": 2,
+            "receiver": "staff-2.near",
+            "amount": "1000002",
+            "path": [
+              "0000000000000000000000000000000000000000000000000000000000000000",
+              "a0ec232cc8c1c08cb791cb1fb29e659b1aae4b3e3563b18aa81e1c9da7a66524"
+            ]
+          }
+        ]
+      },
+      {
+        "root": "f9fbf1b25222ddae99a36dee884647ce6f1f22e6d2a1285cea363a59032b4e1a",
+        "lines": [
+          {
+            "index": 0,
+            "receiver": "staff-0.near",
+            "amount": "1000000",
+            "path": [
+              "0b813fa783053e7d428963742a58bae175de35a1b3af262e6b6bfcef7528729e",
+              "2e6117967108812f37425177602acd2cd4b73ab6db90f68065961dcb4e860d7e",
+              "f0959242ad7514bd8058446b280258c1ac84add472fb8276f2519b9572579a9e"
+            ]
+          },
+          {
+            "index": 1,
+            "receiver": "staff-1.near",
+            "amount": "1000001",
+            "path": [
+              "3ed5d2e673935b1ecaaa206cd25683bfb98c0087d8f5c9545c808363329d8d9b",
+              "2e6117967108812f37425177602acd2cd4b73ab6db90f68065961dcb4e860d7e",
+              "f0959242ad7514bd8058446b280258c1ac84add472fb8276f2519b9572579a9e"
+            ]
+          },
+          {
+            "index": 2,
+            "receiver": "staff-2.near",
+            "amount": "1000002",
+            "path": [
+              "735550e6fc3adf579cabfac213cabd7766d841bbca9cb847b0381001e8146014",
+              "a0ec232cc8c1c08cb791cb1fb29e659b1aae4b3e3563b18aa81e1c9da7a66524",
+              "f0959242ad7514bd8058446b280258c1ac84add472fb8276f2519b9572579a9e"
+            ]
+          },
+          {
+            "index": 3,
+            "receiver": "staff-3.near",
+            "amount": "1000003",
+            "path": [
+              "48b688f58df410fc0dc8f43dc1be6838c328998f5b05d8a8562b5d0d776327a2",
+              "a0ec232cc8c1c08cb791cb1fb29e659b1aae4b3e3563b18aa81e1c9da7a66524",
+              "f0959242ad7514bd8058446b280258c1ac84add472fb8276f2519b9572579a9e"
+            ]
+          },
+          {
+            "index": 4,
+            "receiver": "staff-4.near",
+            "amount": "1000004",
+            "path": [
+              "0000000000000000000000000000000000000000000000000000000000000000",
+              "ae0798d0ecaed2b778eddebf18f071a561c53658c05e76cedecc27cafbdbc577",
+              "b830b46b9b0b29e9cc0169f672cd98f01537f498f00806c9997157445ac1d70f"
+            ]
+          }
+        ]
+      },
+      {
+        "root": "127796b9cf40af16b79c11a153590267abb13121ac0776ee3ff39ee226af6d40",
+        "lines": [
+          {
+            "index": 0,
+            "receiver": "staff-0.near",
+            "amount": "1000000",
+            "path": [
+              "0b813fa783053e7d428963742a58bae175de35a1b3af262e6b6bfcef7528729e",
+              "2e6117967108812f37425177602acd2cd4b73ab6db90f68065961dcb4e860d7e",
+              "1c61b990b903162f40bd29491761a4b79943a3e10e337c320814af578750f4b9"
+            ]
+          },
+          {
+            "index": 1,
+            "receiver": "staff-1.near",
+            "amount": "1000001",
+            "path": [
+              "3ed5d2e673935b1ecaaa206cd25683bfb98c0087d8f5c9545c808363329d8d9b",
+              "2e6117967108812f37425177602acd2cd4b73ab6db90f68065961dcb4e860d7e",
+              "1c61b990b903162f40bd29491761a4b79943a3e10e337c320814af578750f4b9"
+            ]
+          },
+          {
+            "index": 2,
+            "receiver": "staff-2.near",
+            "amount": "1000002",
+            "path": [
+              "735550e6fc3adf579cabfac213cabd7766d841bbca9cb847b0381001e8146014",
+              "a0ec232cc8c1c08cb791cb1fb29e659b1aae4b3e3563b18aa81e1c9da7a66524",
+              "1c61b990b903162f40bd29491761a4b79943a3e10e337c320814af578750f4b9"
+            ]
+          },
+          {
+            "index": 3,
+            "receiver": "staff-3.near",
+            "amount": "1000003",
+            "path": [
+              "48b688f58df410fc0dc8f43dc1be6838c328998f5b05d8a8562b5d0d776327a2",
+              "a0ec232cc8c1c08cb791cb1fb29e659b1aae4b3e3563b18aa81e1c9da7a66524",
+              "1c61b990b903162f40bd29491761a4b79943a3e10e337c320814af578750f4b9"
+            ]
+          },
+          {
+            "index": 4,
+            "receiver": "staff-4.near",
+            "amount": "1000004",
+            "path": [
+              "7fb172806826ddbdb309dc06669111396435a2c2808219163098ce848d9c3531",
+              "59efc15bc9d024b73d6b6bc68ad67be9bfcbd3c27492e6aead99efee39c62185",
+              "b830b46b9b0b29e9cc0169f672cd98f01537f498f00806c9997157445ac1d70f"
+            ]
+          },
+          {
+            "index": 5,
+            "receiver": "staff-5.near",
+            "amount": "1000005",
+            "path": [
+              "0cbc0459cf6ab6afbfaaed4bcbafbb8bd73ea5ed9bc1085a1b9307172844b224",
+              "59efc15bc9d024b73d6b6bc68ad67be9bfcbd3c27492e6aead99efee39c62185",
+              "b830b46b9b0b29e9cc0169f672cd98f01537f498f00806c9997157445ac1d70f"
+            ]
+          },
+          {
+            "index": 6,
+            "receiver": "staff-6.near",
+            "amount": "1000006",
+            "path": [
+              "1473b44f4bf7eb75e005b9275a5bb5822ea97c5a7af1d3d2eb76d24d96a40204",
+              "b34a89d386854f31c9d14ec1673b92e6abdf269c267c77c4eac6d244d5e33a34",
+              "b830b46b9b0b29e9cc0169f672cd98f01537f498f00806c9997157445ac1d70f"
+            ]
+          },
+          {
+            "index": 7,
+            "receiver": "staff-7.near",
+            "amount": "1000007",
+            "path": [
+              "b2cf82bdea37010aa23c938538142a9f86b21e5748658d24ede1458a5fe44791",
+              "b34a89d386854f31c9d14ec1673b92e6abdf269c267c77c4eac6d244d5e33a34",
+              "b830b46b9b0b29e9cc0169f672cd98f01537f498f00806c9997157445ac1d70f"
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

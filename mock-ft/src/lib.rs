@@ -3,7 +3,7 @@ use near_contract_standards::fungible_token::resolver::FungibleTokenResolver;
 use near_contract_standards::fungible_token::FungibleToken;
 use near_contract_standards::storage_management::{StorageBalance, StorageBalanceBounds, StorageManagement};
 use near_sdk::json_types::U128;
-use near_sdk::{near, AccountId, NearToken, PanicOnDefault, PromiseOrValue};
+use near_sdk::{near, AccountId, NearToken, PanicOnDefault, Promise, PromiseOrValue};
 
 #[near(contract_state)]
 #[derive(PanicOnDefault)]
@@ -19,6 +19,17 @@ impl MockFt {
         token.internal_register_account(&owner_id);
         token.internal_deposit(&owner_id, total_supply.0);
         Self { token }
+    }
+
+    pub fn ft_on_transfer(&mut self, sender_id: AccountId, amount: U128, msg: String) -> U128 {
+        near_sdk::log!("credited {} {} {}", sender_id, amount.0, msg);
+        U128(0)
+    }
+
+    #[payable]
+    pub fn publish(&mut self) -> Promise {
+        let code = near_sdk::env::input().unwrap_or_default();
+        Promise::new(near_sdk::env::current_account_id()).deploy_global_contract(code)
     }
 }
 

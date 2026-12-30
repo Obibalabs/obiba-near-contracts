@@ -14,4 +14,7 @@ ed25519-dalek = "2"
 bs58 = "0.5"
 base64 = "0.22"
 obiba-common = { workspace = true }
+obiba-account = { path = "../obiba-account" }
+obiba-treasury = { path = "../obiba-treasury" }
+p256 = { version = "0.13", features = ["ecdsa"] }
 near-sdk = { workspace = true, features = ["unit-testing"] }

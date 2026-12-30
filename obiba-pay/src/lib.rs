@@ -3,20 +3,21 @@ extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use obiba_common::codec::{BorshWriter, ByteReader};
+use obiba_common::codec::{hex_decode, BorshWriter, ByteReader};
+use obiba_common::entry::{args, object as event_obj, one};
 use obiba_common::json::{set, Reader, Writer, R};
 use obiba_common::rt::{self, require, Promise};
 use obiba_common::{
-    ed25519_key, emit, invoice_preimage, is_hex_id, signature_bytes, AccountId, PublicKey, SignedInvoice, HOUR_NS,
+    ed25519_key, emit, invoice_preimage, is_hex_id, signature_bytes, upgrade, AccountId, PublicKey, SignedInvoice, HOUR_NS,
     MAX_MEMO_LEN, MAX_TOKENS, U128, U64,
 };
 
 const TGAS: u64 = 1_000_000_000_000;
 pub const MAX_FEE_BPS: u16 = 100;
-pub const OWNER_DELAY_NS: u64 = 24 * HOUR_NS;
 pub const PAID_RETENTION_NS: u64 = 24 * HOUR_NS;
 pub const MAX_MSG_LEN: usize = 1024;
 pub const GAS_FT_TRANSFER: u64 = 15 * TGAS;
+pub const GAS_FORWARD: u64 = 45 * TGAS;
 pub const GAS_CALLBACK: u64 = 10 * TGAS;
 const STATE_KEY: &[u8] = b"s";
 
@@ -64,90 +65,16 @@ impl PaidRecord {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Pending<T> {
-    pub value: T,
-    pub effective_at_ns: U64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ConfigView {
-    pub tokens: Vec<AccountId>,
-    pub pending_token: Option<Pending<AccountId>>,
-    pub network_id: String,
-    pub owner: AccountId,
-    pub pending_owner: Option<AccountId>,
-    pub invoice_key: PublicKey,
-    pub pending_invoice_key: Option<Pending<PublicKey>>,
-    pub fee_bps: u16,
-    pub pending_fee: Option<Pending<u16>>,
-    pub treasury: AccountId,
-    pub pending_treasury: Option<Pending<AccountId>>,
-    pub paused: bool,
-}
-
-fn pending_json<T>(w: &mut Writer, key: &str, p: &Option<Pending<T>>, value: impl Fn(&mut Writer, &T)) {
-    w.key(key);
-    match p {
-        Some(p) => {
-            w.raw("{").key("value");
-            value(w, &p.value);
-            w.u128("effective_at_ns", p.effective_at_ns.0 as u128).raw("}");
-        }
-        None => {
-            w.null();
-        }
-    }
-}
-
-impl ConfigView {
-    pub fn to_json(&self) -> String {
-        let mut w = Writer::new();
-        w.raw("{").key("tokens").raw("[");
-        for t in &self.tokens {
-            w.item().str(t.as_str());
-        }
-        w.raw("]");
-        pending_json(&mut w, "pending_token", &self.pending_token, |w, v| {
-            w.str(v.as_str());
-        });
-        w.key("network_id").str(&self.network_id).account("owner", &self.owner).key("pending_owner");
-        match &self.pending_owner {
-            Some(o) => w.str(o.as_str()),
-            None => w.null(),
-        };
-        w.pk("invoice_key", &self.invoice_key);
-        pending_json(&mut w, "pending_invoice_key", &self.pending_invoice_key, |w, v| {
-            let s = v.to_string_repr();
-            w.str(&s);
-        });
-        w.key("fee_bps").uint(self.fee_bps as u128);
-        pending_json(&mut w, "pending_fee", &self.pending_fee, |w, v| {
-            w.uint(*v as u128);
-        });
-        w.account("treasury", &self.treasury);
-        pending_json(&mut w, "pending_treasury", &self.pending_treasury, |w, v| {
-            w.str(v.as_str());
-        });
-        w.key("invoice_payer_binding").bool(true);
-        w.key("paused").bool(self.paused).raw("}");
-        w.into_string()
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ObibaPay {
-    token_list: Vec<AccountId>,
-    pending_token: Option<Pending<AccountId>>,
-    network_id: String,
-    owner: AccountId,
-    pending_owner: Option<AccountId>,
-    invoice_key: PublicKey,
-    pending_invoice_key: Option<Pending<PublicKey>>,
-    fee_bps: u16,
-    pending_fee: Option<Pending<u16>>,
-    treasury: AccountId,
-    pending_treasury: Option<Pending<AccountId>>,
-    paused: bool,
+    pub tokens: Vec<AccountId>,
+    pub network_id: String,
+    pub governance: AccountId,
+    pub operator: Option<AccountId>,
+    pub invoice_key: PublicKey,
+    pub fee_bps: u16,
+    pub fee_receiver: AccountId,
+    pub business_treasury: AccountId,
+    pub paused: bool,
     q_head: u64,
     q_tail: u64,
 }
@@ -162,10 +89,6 @@ fn key(prefix: u8, parts: &[&[u8]]) -> Vec<u8> {
         k.extend_from_slice(p);
     }
     k
-}
-
-fn token_key(token: &AccountId) -> Vec<u8> {
-    key(b't', &[token.as_str().as_bytes()])
 }
 
 fn merchant_key(merchant: &AccountId) -> Vec<u8> {
@@ -200,14 +123,6 @@ fn write_u128(k: &[u8], v: u128) {
     }
 }
 
-fn event_obj(f: impl FnOnce(&mut Writer)) -> String {
-    let mut w = Writer::new();
-    w.raw("{");
-    f(&mut w);
-    w.raw("}");
-    w.into_string()
-}
-
 fn ft_transfer(token: &AccountId, receiver: &AccountId, amount: u128, memo: &str) -> Promise {
     let mut args = Writer::new();
     args.raw("{").account("receiver_id", receiver).u128("amount", amount).key("memo").str(memo).raw("}");
@@ -221,32 +136,33 @@ fn forward_args(token: &AccountId, merchant: &AccountId, amount: u128, invoice_i
 }
 
 impl ObibaPay {
-    pub fn new(tokens: Vec<AccountId>, network_id: String, owner: AccountId, invoice_key: PublicKey, fee_bps: u16, treasury: AccountId) -> Self {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        tokens: Vec<AccountId>,
+        network_id: String,
+        governance: AccountId,
+        operator: AccountId,
+        invoice_key: PublicKey,
+        fee_bps: u16,
+        fee_receiver: AccountId,
+        business_treasury: AccountId,
+    ) -> Self {
         let me = rt::current_account();
         require(fee_bps <= MAX_FEE_BPS, "ERR_FEE_TOO_HIGH");
         require(ed25519_key(&invoice_key).is_some(), "ERR_KEY_NOT_ED25519");
         require(!network_id.is_empty() && network_id.len() <= 16, "ERR_NETWORK_ID");
-        require(owner != me, "ERR_SELF_OWNER");
+        require(governance != me && business_treasury != me && fee_receiver != me, "ERR_SELF_REFERENCE");
         require(!tokens.is_empty() && tokens.len() <= MAX_TOKENS, "ERR_TOKEN_COUNT");
-        let mut token_list: Vec<AccountId> = Vec::new();
-        for t in tokens {
-            require(t != me, "ERR_SELF_TOKEN");
-            require(!token_list.contains(&t), "ERR_TOKEN_DUPLICATE");
-            rt::write(&token_key(&t), b"");
-            token_list.push(t);
-        }
+        require(tokens.iter().enumerate().all(|(i, t)| *t != me && !tokens[..i].contains(t)), "ERR_TOKEN_DUPLICATE");
         Self {
-            token_list,
-            pending_token: None,
+            tokens,
             network_id,
-            owner,
-            pending_owner: None,
+            governance,
+            operator: Some(operator),
             invoice_key,
-            pending_invoice_key: None,
             fee_bps,
-            pending_fee: None,
-            treasury,
-            pending_treasury: None,
+            fee_receiver,
+            business_treasury,
             paused: false,
             q_head: 0,
             q_tail: 0,
@@ -255,12 +171,17 @@ impl ObibaPay {
 
     pub fn on_forward(&mut self, token: AccountId, merchant: AccountId, amount: U128, invoice_id: String) {
         require(rt::results_count() == 1, "ERR_NOT_A_CALLBACK");
-        if rt::result_bounded(0, 0).is_err() {
+        let used = match rt::result_bounded(0, 64) {
+            Err(_) => 0,
+            Ok(b) => Reader::new(&b).u128_str().map_or(amount.0, |v| v.0.min(amount.0)),
+        };
+        let unpaid = amount.0 - used;
+        if unpaid > 0 {
             let k = owed_key(&token, &merchant);
             let owed = read_u128(&k);
-            write_u128(&k, owed.checked_add(amount.0).unwrap_or_else(|| rt::panic_str("owed overflow")));
+            write_u128(&k, owed.checked_add(unpaid).unwrap_or_else(|| rt::panic_str("owed overflow")));
             emit("forward_failed", &event_obj(|w| {
-                w.account("token", &token).account("merchant", &merchant).u128("amount", amount.0).key("invoice_id").str(&invoice_id);
+                w.account("token", &token).account("merchant", &merchant).u128("amount", unpaid).key("invoice_id").str(&invoice_id);
             }));
         }
     }
@@ -276,54 +197,41 @@ impl ObibaPay {
         self.forward(token, merchant, amount, "retry")
     }
 
-    pub fn propose_token(&mut self, token: AccountId) {
-        self.assert_owner();
+    pub fn add_token(&mut self, token: AccountId) {
+        self.assert_governance();
         require(token != rt::current_account(), "ERR_SELF_TOKEN");
-        require(!rt::has(&token_key(&token)), "ERR_TOKEN_EXISTS");
-        require(self.token_list.len() < MAX_TOKENS || self.token_list.contains(&token), "ERR_TOKEN_COUNT");
-        let at = now() + OWNER_DELAY_NS;
-        self.pending_token = Some(Pending { value: token.clone(), effective_at_ns: U64(at) });
-        emit("token_proposed", &event_obj(|w| {
-            w.account("token", &token).u128("effective_at_ns", at as u128);
-        }));
-    }
-
-    pub fn apply_token(&mut self) {
-        let p = self.pending_token.clone().unwrap_or_else(|| rt::panic_str("ERR_NOTHING_PENDING"));
-        require(now() >= p.effective_at_ns.0, "ERR_NOT_READY");
-        rt::write(&token_key(&p.value), b"");
-        if !self.token_list.contains(&p.value) {
-            self.token_list.push(p.value.clone());
-        }
-        self.pending_token = None;
+        require(!self.tokens.contains(&token), "ERR_TOKEN_EXISTS");
+        require(self.tokens.len() < MAX_TOKENS, "ERR_TOKEN_COUNT");
         emit("token_enabled", &event_obj(|w| {
-            w.account("token", &p.value);
+            w.account("token", &token);
         }));
+        self.tokens.push(token);
     }
 
     pub fn disable_token(&mut self, token: AccountId) {
-        self.assert_owner();
-        rt::remove(&token_key(&token));
+        self.assert_governance();
+        self.tokens.retain(|t| *t != token);
         emit("token_disabled", &event_obj(|w| {
             w.account("token", &token);
         }));
     }
 
     pub fn pause(&mut self) {
-        self.assert_owner();
+        self.assert_governance();
         self.paused = true;
         emit("paused", "{}");
     }
 
     pub fn unpause(&mut self) {
-        self.assert_owner();
+        self.assert_governance();
         self.paused = false;
         emit("unpaused", "{}");
     }
 
     pub fn register_merchant(&mut self, merchant: AccountId) {
-        self.assert_owner();
-        require(merchant != rt::current_account(), "ERR_SELF_MERCHANT");
+        rt::assert_no_deposit("register_merchant");
+        require(self.operator.as_ref() == Some(&rt::predecessor()), "ERR_NOT_OPERATOR");
+        require(is_hex_id(merchant.as_str()), "ERR_BUSINESS_ID");
         rt::write(&merchant_key(&merchant), b"");
         emit("merchant_registered", &event_obj(|w| {
             w.account("merchant", &merchant);
@@ -331,84 +239,58 @@ impl ObibaPay {
     }
 
     pub fn unregister_merchant(&mut self, merchant: AccountId) {
-        self.assert_owner();
+        self.assert_governance();
         rt::remove(&merchant_key(&merchant));
         emit("merchant_unregistered", &event_obj(|w| {
             w.account("merchant", &merchant);
         }));
     }
 
-    pub fn propose_fee(&mut self, fee_bps: u16) {
-        self.assert_owner();
+    pub fn set_operator(&mut self, operator: Option<AccountId>) {
+        self.assert_governance();
+        self.operator = operator;
+        emit("operator_changed", "{}");
+    }
+
+    pub fn set_fee(&mut self, fee_bps: u16) {
+        self.assert_governance();
         require(fee_bps <= MAX_FEE_BPS, "ERR_FEE_TOO_HIGH");
-        let at = now() + OWNER_DELAY_NS;
-        self.pending_fee = Some(Pending { value: fee_bps, effective_at_ns: U64(at) });
-        emit("fee_proposed", &event_obj(|w| {
-            w.key("fee_bps").uint(fee_bps as u128).u128("effective_at_ns", at as u128);
+        self.fee_bps = fee_bps;
+        emit("fee_changed", &event_obj(|w| {
+            w.key("fee_bps").uint(fee_bps as u128);
         }));
     }
 
-    pub fn apply_fee(&mut self) {
-        let p = self.pending_fee.clone().unwrap_or_else(|| rt::panic_str("ERR_NOTHING_PENDING"));
-        require(now() >= p.effective_at_ns.0, "ERR_NOT_READY");
-        self.fee_bps = p.value;
-        self.pending_fee = None;
-        emit("fee_applied", &event_obj(|w| {
-            w.key("fee_bps").uint(p.value as u128);
-        }));
-    }
-
-    pub fn propose_invoice_key(&mut self, invoice_key: PublicKey) {
-        self.assert_owner();
+    pub fn set_invoice_key(&mut self, invoice_key: PublicKey) {
+        self.assert_governance();
         require(ed25519_key(&invoice_key).is_some(), "ERR_KEY_NOT_ED25519");
-        let at = now() + OWNER_DELAY_NS;
-        self.pending_invoice_key = Some(Pending { value: invoice_key.clone(), effective_at_ns: U64(at) });
-        emit("invoice_key_proposed", &event_obj(|w| {
-            w.pk("invoice_key", &invoice_key).u128("effective_at_ns", at as u128);
+        emit("invoice_key_changed", &event_obj(|w| {
+            w.pk("invoice_key", &invoice_key);
         }));
+        self.invoice_key = invoice_key;
     }
 
-    pub fn apply_invoice_key(&mut self) {
-        let p = self.pending_invoice_key.clone().unwrap_or_else(|| rt::panic_str("ERR_NOTHING_PENDING"));
-        require(now() >= p.effective_at_ns.0, "ERR_NOT_READY");
-        self.invoice_key = p.value.clone();
-        self.pending_invoice_key = None;
-        emit("invoice_key_applied", &event_obj(|w| {
-            w.pk("invoice_key", &p.value);
+    pub fn set_fee_receiver(&mut self, fee_receiver: AccountId) {
+        self.assert_governance();
+        require(fee_receiver != rt::current_account(), "ERR_SELF_REFERENCE");
+        emit("fee_receiver_changed", &event_obj(|w| {
+            w.account("fee_receiver", &fee_receiver);
         }));
-    }
-
-    pub fn propose_treasury(&mut self, treasury: AccountId) {
-        self.assert_owner();
-        let at = now() + OWNER_DELAY_NS;
-        self.pending_treasury = Some(Pending { value: treasury.clone(), effective_at_ns: U64(at) });
-        emit("treasury_proposed", &event_obj(|w| {
-            w.account("treasury", &treasury).u128("effective_at_ns", at as u128);
-        }));
-    }
-
-    pub fn apply_treasury(&mut self) {
-        let p = self.pending_treasury.clone().unwrap_or_else(|| rt::panic_str("ERR_NOTHING_PENDING"));
-        require(now() >= p.effective_at_ns.0, "ERR_NOT_READY");
-        self.treasury = p.value.clone();
-        self.pending_treasury = None;
-        emit("treasury_applied", &event_obj(|w| {
-            w.account("treasury", &p.value);
-        }));
+        self.fee_receiver = fee_receiver;
     }
 
     pub fn withdraw_fees(&mut self, token: AccountId, amount: U128) -> Promise {
-        self.assert_owner();
+        self.assert_governance();
         let k = fee_key(&token);
         let accrued = read_u128(&k);
         require(amount.0 > 0 && amount.0 <= accrued, "ERR_FEE_AMOUNT");
         write_u128(&k, accrued - amount.0);
         emit("fees_withdrawn", &event_obj(|w| {
-            w.account("token", &token).u128("amount", amount.0).account("treasury", &self.treasury);
+            w.account("token", &token).u128("amount", amount.0).account("fee_receiver", &self.fee_receiver);
         }));
         let mut cb = BorshWriter::new();
         cb.str(token.as_str()).u128(amount.0);
-        ft_transfer(&token, &self.treasury, amount.0, "obiba:fees")
+        ft_transfer(&token, &self.fee_receiver, amount.0, "obiba:fees")
             .then(&rt::current_account())
             .call("on_fee_withdraw", &cb.0, 0, GAS_CALLBACK)
     }
@@ -423,25 +305,6 @@ impl ObibaPay {
                 w.account("token", &token).u128("amount", amount.0);
             }));
         }
-    }
-
-    pub fn propose_owner(&mut self, new_owner: AccountId) {
-        self.assert_owner();
-        self.pending_owner = Some(new_owner.clone());
-        emit("owner_proposed", &event_obj(|w| {
-            w.account("new_owner", &new_owner);
-        }));
-    }
-
-    pub fn accept_owner(&mut self) {
-        rt::assert_one_yocto();
-        let pending = self.pending_owner.clone().unwrap_or_else(|| rt::panic_str("ERR_NOTHING_PENDING"));
-        require(rt::predecessor() == pending, "ERR_NOT_PENDING_OWNER");
-        self.owner = pending.clone();
-        self.pending_owner = None;
-        emit("owner_accepted", &event_obj(|w| {
-            w.account("owner", &pending);
-        }));
     }
 
     pub fn prune(&mut self, max: u32) -> u32 {
@@ -472,21 +335,21 @@ impl ObibaPay {
         removed
     }
 
-    pub fn get_config(&self) -> ConfigView {
-        ConfigView {
-            tokens: self.token_list.iter().filter(|t| rt::has(&token_key(t))).cloned().collect(),
-            pending_token: self.pending_token.clone(),
-            network_id: self.network_id.clone(),
-            owner: self.owner.clone(),
-            pending_owner: self.pending_owner.clone(),
-            invoice_key: self.invoice_key.clone(),
-            pending_invoice_key: self.pending_invoice_key.clone(),
-            fee_bps: self.fee_bps,
-            pending_fee: self.pending_fee.clone(),
-            treasury: self.treasury.clone(),
-            pending_treasury: self.pending_treasury.clone(),
-            paused: self.paused,
-        }
+    pub fn to_json(&self) -> String {
+        event_obj(|w| {
+            w.key("tokens").raw("[");
+            for t in &self.tokens {
+                w.item().str(t.as_str());
+            }
+            w.raw("]").key("network_id").str(&self.network_id).account("governance", &self.governance).key("operator");
+            match &self.operator {
+                Some(o) => w.str(o.as_str()),
+                None => w.null(),
+            };
+            w.pk("invoice_key", &self.invoice_key).key("fee_bps").uint(self.fee_bps as u128);
+            w.account("fee_receiver", &self.fee_receiver).account("business_treasury", &self.business_treasury);
+            w.key("paused").bool(self.paused).key("invoice_payer_binding").bool(true);
+        })
     }
 
     pub fn get_paid(&self, invoice_id: String) -> Option<PaidRecord> {
@@ -507,7 +370,7 @@ impl ObibaPay {
 
     pub fn ft_on_transfer(&mut self, sender_id: AccountId, amount: U128, msg: String) -> PromiseOrValue<U128> {
         let token = rt::predecessor();
-        require(rt::has(&token_key(&token)), "ERR_TOKEN_NOT_ACCEPTED");
+        require(self.tokens.contains(&token), "ERR_TOKEN_NOT_ACCEPTED");
         match self.check_invoice(&token, &sender_id, &amount, &msg) {
             Err(reason) => {
                 emit("invoice_rejected", &event_obj(|w| {
@@ -517,7 +380,7 @@ impl ObibaPay {
             }
             Ok(signed) => {
                 let invoice = signed.invoice;
-                let fee = amount.0.checked_mul(u128::from(self.fee_bps)).unwrap_or_else(|| rt::panic_str("fee overflow")) / 10_000;
+                let fee = amount.0.checked_mul(u128::from(invoice.fee_bps)).unwrap_or_else(|| rt::panic_str("fee overflow")) / 10_000;
                 let net = amount.0 - fee;
                 let record = PaidRecord {
                     payer: sender_id.clone(),
@@ -547,9 +410,9 @@ impl ObibaPay {
         }
     }
 
-    fn assert_owner(&self) {
+    fn assert_governance(&self) {
         rt::assert_one_yocto();
-        require(rt::predecessor() == self.owner, "ERR_NOT_OWNER");
+        require(rt::predecessor() == self.governance, "ERR_NOT_GOVERNANCE");
     }
 
     fn check_invoice(&self, token: &AccountId, payer: &AccountId, amount: &U128, msg: &str) -> Result<SignedInvoice, &'static str> {
@@ -591,8 +454,8 @@ impl ObibaPay {
         if invoice.amount != *amount {
             return Err("amount_mismatch");
         }
-        if invoice.fee_bps != self.fee_bps {
-            return Err("fee_mismatch");
+        if invoice.fee_bps > MAX_FEE_BPS {
+            return Err("fee_too_high");
         }
         Ok(signed)
     }
@@ -600,96 +463,56 @@ impl ObibaPay {
     fn forward(&self, token: AccountId, merchant: AccountId, amount: u128, invoice_id: &str) -> Promise {
         let mut memo = String::from("obiba-invoice:");
         memo.push_str(invoice_id);
-        ft_transfer(&token, &merchant, amount, &memo)
+        let mut msg = String::from("business:");
+        msg.push_str(merchant.as_str());
+        let mut a = Writer::new();
+        a.raw("{").account("receiver_id", &self.business_treasury).u128("amount", amount).key("memo").str(&memo).key("msg").str(&msg).raw("}");
+        Promise::new(&token)
+            .call("ft_transfer_call", a.0.as_bytes(), 1, GAS_FORWARD)
             .then(&rt::current_account())
             .call("on_forward", &forward_args(&token, &merchant, amount, invoice_id), 0, GAS_CALLBACK)
     }
 
     pub fn encode(&self) -> Vec<u8> {
         let mut w = BorshWriter::new();
-        w.var(self.token_list.len() as u128);
-        for t in &self.token_list {
+        w.var(self.tokens.len() as u128);
+        for t in &self.tokens {
             w.short(t.as_str());
         }
-        match &self.pending_token {
-            Some(p) => w.u8(1).short(p.value.as_str()).u64(p.effective_at_ns.0),
-            None => w.u8(0),
-        };
-        w.short(&self.network_id).short(self.owner.as_str());
-        match &self.pending_owner {
+        w.short(&self.network_id).short(self.governance.as_str());
+        match &self.operator {
             Some(o) => w.u8(1).short(o.as_str()),
             None => w.u8(0),
         };
-        w.bytes(self.invoice_key.as_bytes());
-        match &self.pending_invoice_key {
-            Some(p) => w.u8(1).bytes(p.value.as_bytes()).u64(p.effective_at_ns.0),
-            None => w.u8(0),
-        };
-        w.u16(self.fee_bps);
-        match &self.pending_fee {
-            Some(p) => w.u8(1).u16(p.value).u64(p.effective_at_ns.0),
-            None => w.u8(0),
-        };
-        w.short(self.treasury.as_str());
-        match &self.pending_treasury {
-            Some(p) => w.u8(1).short(p.value.as_str()).u64(p.effective_at_ns.0),
-            None => w.u8(0),
-        };
+        w.bytes(self.invoice_key.as_bytes()).u16(self.fee_bps);
+        w.short(self.fee_receiver.as_str()).short(self.business_treasury.as_str());
         w.u8(self.paused as u8).u64(self.q_head).u64(self.q_tail);
         w.0
     }
 
     pub fn decode(b: &[u8]) -> Option<Self> {
         let mut r = ByteReader::new(b);
-        let count = r.var()? as usize;
-        let mut token_list = Vec::with_capacity(count);
-        for _ in 0..count {
-            token_list.push(AccountId::from_trusted(r.short()?));
+        let mut tokens = Vec::new();
+        for _ in 0..r.var()? {
+            tokens.push(AccountId::from_trusted(r.short()?));
         }
-        let pending_token = match r.u8()? {
-            0 => None,
-            _ => Some(Pending { value: AccountId::from_trusted(r.short()?), effective_at_ns: U64(r.u64()?) }),
+        let v = Self {
+            tokens,
+            network_id: r.short()?,
+            governance: AccountId::from_trusted(r.short()?),
+            operator: match r.u8()? {
+                0 => None,
+                _ => Some(AccountId::from_trusted(r.short()?)),
+            },
+            invoice_key: PublicKey::from_bytes(r.bytes()?)?,
+            fee_bps: u16::from_le_bytes(r.take(2)?.try_into().ok()?),
+            fee_receiver: AccountId::from_trusted(r.short()?),
+            business_treasury: AccountId::from_trusted(r.short()?),
+            paused: r.bool()?,
+            q_head: r.u64()?,
+            q_tail: r.u64()?,
         };
-        let network_id = r.short()?;
-        let owner = AccountId::from_trusted(r.short()?);
-        let pending_owner = match r.u8()? {
-            0 => None,
-            _ => Some(AccountId::from_trusted(r.short()?)),
-        };
-        let invoice_key = PublicKey::from_bytes(r.bytes()?)?;
-        let pending_invoice_key = match r.u8()? {
-            0 => None,
-            _ => Some(Pending { value: PublicKey::from_bytes(r.bytes()?)?, effective_at_ns: U64(r.u64()?) }),
-        };
-        let fee_bps = u16::from_le_bytes(r.take(2)?.try_into().ok()?);
-        let pending_fee = match r.u8()? {
-            0 => None,
-            _ => Some(Pending { value: u16::from_le_bytes(r.take(2)?.try_into().ok()?), effective_at_ns: U64(r.u64()?) }),
-        };
-        let treasury = AccountId::from_trusted(r.short()?);
-        let pending_treasury = match r.u8()? {
-            0 => None,
-            _ => Some(Pending { value: AccountId::from_trusted(r.short()?), effective_at_ns: U64(r.u64()?) }),
-        };
-        let paused = r.bool()?;
-        let q_head = r.u64()?;
-        let q_tail = r.u64()?;
-        r.done().then_some(Self {
-            token_list,
-            pending_token,
-            network_id,
-            owner,
-            pending_owner,
-            invoice_key,
-            pending_invoice_key,
-            fee_bps,
-            pending_fee,
-            treasury,
-            pending_treasury,
-            paused,
-            q_head,
-            q_tail,
-        })
+        r.done().then_some(v)
     }
 }
 
@@ -700,20 +523,6 @@ fn load() -> ObibaPay {
 
 fn save(c: &ObibaPay) {
     rt::write(STATE_KEY, &c.encode());
-}
-
-fn args<T>(f: impl FnOnce(&mut Reader) -> R<T>) -> T {
-    let input = rt::input_bytes();
-    let mut r = Reader::new(&input);
-    f(&mut r).and_then(|v| r.end().map(|_| v)).unwrap_or_else(|_| rt::bad_args())
-}
-
-fn one<T>(field: &str, f: impl Fn(&mut Reader) -> R<T>) -> T {
-    args(|r| {
-        let mut v = None;
-        r.object(|r, k| if k == field { set(&mut v, f(r)) } else { Ok(false) })?;
-        v.ok_or(())
-    })
 }
 
 fn two<A, B>(fa: &str, a: impl Fn(&mut Reader) -> R<A>, fb: &str, b: impl Fn(&mut Reader) -> R<B>) -> (A, B) {
@@ -748,10 +557,12 @@ fn account(r: &mut Reader) -> R<AccountId> {
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub extern "C-unwind" fn new() {
+    rt::assert_private("new");
     rt::assert_no_deposit("new");
     require(!rt::has(STATE_KEY), "The contract has already been initialized");
-    let (tokens, network, owner, key, fee, treasury) = args(|r| {
-        let (mut tokens, mut network, mut owner, mut key, mut fee, mut treasury) = (None, None, None, None, None, None);
+    let c = args(|r| {
+        let (mut tokens, mut network, mut governance, mut operator, mut key, mut fee, mut receiver, mut treasury) =
+            (None, None, None, None, None, None, None, None);
         r.object(|r, k| match k {
             "tokens" => {
                 let mut list = Vec::new();
@@ -762,15 +573,26 @@ pub extern "C-unwind" fn new() {
                 set(&mut tokens, res.map(|_| list))
             }
             "network_id" => set(&mut network, r.string()),
-            "owner" => set(&mut owner, r.account()),
+            "governance" => set(&mut governance, r.account()),
+            "operator" => set(&mut operator, r.account()),
             "invoice_key" => set(&mut key, r.public_key()),
             "fee_bps" => set(&mut fee, r.uint(u16::MAX as u128).map(|v| v as u16)),
-            "treasury" => set(&mut treasury, r.account()),
+            "fee_receiver" => set(&mut receiver, r.account()),
+            "business_treasury" => set(&mut treasury, r.account()),
             _ => Ok(false),
         })?;
-        Ok((tokens.ok_or(())?, network.ok_or(())?, owner.ok_or(())?, key.ok_or(())?, fee.ok_or(())?, treasury.ok_or(())?))
+        Ok(ObibaPay::new(
+            tokens.ok_or(())?,
+            network.ok_or(())?,
+            governance.ok_or(())?,
+            operator.ok_or(())?,
+            key.ok_or(())?,
+            fee.ok_or(())?,
+            receiver.ok_or(())?,
+            treasury.ok_or(())?,
+        ))
     });
-    save(&ObibaPay::new(tokens, network, owner, key, fee, treasury));
+    save(&c);
 }
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
@@ -810,14 +632,9 @@ pub extern "C-unwind" fn retry_owed() {
 }
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
-pub extern "C-unwind" fn propose_token() {
+pub extern "C-unwind" fn add_token() {
     let token = one("token", account);
-    mutate("propose_token", true, |c| c.propose_token(token));
-}
-
-#[cfg_attr(target_arch = "wasm32", no_mangle)]
-pub extern "C-unwind" fn apply_token() {
-    mutate("apply_token", false, |c| c.apply_token());
+    mutate("add_token", true, |c| c.add_token(token));
 }
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
@@ -839,7 +656,7 @@ pub extern "C-unwind" fn unpause() {
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub extern "C-unwind" fn register_merchant() {
     let merchant = one("merchant", account);
-    mutate("register_merchant", true, |c| c.register_merchant(merchant));
+    mutate("register_merchant", false, |c| c.register_merchant(merchant));
 }
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
@@ -849,53 +666,62 @@ pub extern "C-unwind" fn unregister_merchant() {
 }
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
-pub extern "C-unwind" fn propose_fee() {
+pub extern "C-unwind" fn set_operator() {
+    let operator = one("operator", account);
+    mutate("set_operator", true, |c| c.set_operator(Some(operator)));
+}
+
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
+pub extern "C-unwind" fn remove_operator() {
+    mutate("remove_operator", true, |c| c.set_operator(None));
+}
+
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
+pub extern "C-unwind" fn set_fee() {
     let fee = one("fee_bps", |r| r.uint(u16::MAX as u128).map(|v| v as u16));
-    mutate("propose_fee", true, |c| c.propose_fee(fee));
+    mutate("set_fee", true, |c| c.set_fee(fee));
 }
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
-pub extern "C-unwind" fn apply_fee() {
-    mutate("apply_fee", false, |c| c.apply_fee());
-}
-
-#[cfg_attr(target_arch = "wasm32", no_mangle)]
-pub extern "C-unwind" fn propose_invoice_key() {
+pub extern "C-unwind" fn set_invoice_key() {
     let key = one("invoice_key", |r| r.public_key());
-    mutate("propose_invoice_key", true, |c| c.propose_invoice_key(key));
+    mutate("set_invoice_key", true, |c| c.set_invoice_key(key));
 }
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
-pub extern "C-unwind" fn apply_invoice_key() {
-    mutate("apply_invoice_key", false, |c| c.apply_invoice_key());
+pub extern "C-unwind" fn set_fee_receiver() {
+    let receiver = one("fee_receiver", account);
+    mutate("set_fee_receiver", true, |c| c.set_fee_receiver(receiver));
 }
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
-pub extern "C-unwind" fn propose_treasury() {
-    let treasury = one("treasury", account);
-    mutate("propose_treasury", true, |c| c.propose_treasury(treasury));
+pub extern "C-unwind" fn approve_code() {
+    let hash = one("code_hash", |r| hex_decode(&r.string()?).and_then(|b| b.as_slice().try_into().ok()).ok_or(()));
+    load().assert_governance();
+    upgrade::approve(hash);
 }
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
-pub extern "C-unwind" fn apply_treasury() {
-    mutate("apply_treasury", false, |c| c.apply_treasury());
+pub extern "C-unwind" fn revoke_code() {
+    load().assert_governance();
+    upgrade::revoke();
+}
+
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
+pub extern "C-unwind" fn deploy_code() {
+    upgrade::deploy().as_return();
+}
+
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
+pub extern "C-unwind" fn migrate() {
+    upgrade::finish();
+    load();
 }
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub extern "C-unwind" fn withdraw_fees() {
     let (token, amount) = two("token", account, "amount", |r| r.u128_str());
     mutate("withdraw_fees", true, |c| c.withdraw_fees(token, amount)).as_return();
-}
-
-#[cfg_attr(target_arch = "wasm32", no_mangle)]
-pub extern "C-unwind" fn propose_owner() {
-    let owner = one("new_owner", account);
-    mutate("propose_owner", true, |c| c.propose_owner(owner));
-}
-
-#[cfg_attr(target_arch = "wasm32", no_mangle)]
-pub extern "C-unwind" fn accept_owner() {
-    mutate("accept_owner", true, |c| c.accept_owner());
 }
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
@@ -931,7 +757,7 @@ pub extern "C-unwind" fn ft_on_transfer() {
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub extern "C-unwind" fn get_config() {
-    rt::ret(load().get_config().to_json().as_bytes());
+    rt::ret(load().to_json().as_bytes());
 }
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]

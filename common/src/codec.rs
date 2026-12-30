@@ -119,20 +119,23 @@ pub fn hex_decode(input: &str) -> Option<Vec<u8>> {
     bytes.chunks(2).map(|p| Some(nibble(p[0])? << 4 | nibble(p[1])?)).collect()
 }
 
-pub fn push_decimal(out: &mut String, mut value: u128) {
-    let mut buf = [0u8; 39];
-    let mut i = buf.len();
-    loop {
-        i -= 1;
-        buf[i] = b'0' + (value % 10) as u8;
-        value /= 10;
-        if value == 0 {
-            break;
-        }
+pub fn div10(value: u128) -> (u128, u8) {
+    let mut quotient = 0u128;
+    let mut rest = 0u64;
+    for shift in [96u32, 64, 32, 0] {
+        let part = rest << 32 | (value >> shift) as u32 as u64;
+        quotient |= ((part / 10) as u128) << shift;
+        rest = part % 10;
     }
-    for b in &buf[i..] {
-        out.push(*b as char);
+    (quotient, rest as u8)
+}
+
+pub fn push_decimal(out: &mut String, value: u128) {
+    let (quotient, digit) = div10(value);
+    if quotient != 0 {
+        push_decimal(out, quotient);
     }
+    out.push((b'0' + digit) as char);
 }
 
 pub fn decimal(value: u128) -> String {
@@ -295,9 +298,83 @@ impl<'a> ByteReader<'a> {
     }
 }
 
+pub struct StateReader<'a>(ByteReader<'a>);
+
+impl<'a> StateReader<'a> {
+    pub fn new(b: &'a [u8]) -> Self {
+        Self(ByteReader::new(b))
+    }
+    #[inline(never)]
+    pub fn take(&mut self, n: usize) -> &'a [u8] {
+        self.0.take(n).unwrap_or_else(|| crate::rt::panic_str("ERR_STATE"))
+    }
+    #[inline(never)]
+    pub fn u8(&mut self) -> u8 {
+        self.take(1)[0]
+    }
+    #[inline(never)]
+    pub fn u64(&mut self) -> u64 {
+        u64::from_le_bytes(self.array())
+    }
+    #[inline(never)]
+    pub fn u128(&mut self) -> u128 {
+        u128::from_le_bytes(self.array())
+    }
+    pub fn flag(&mut self) -> bool {
+        let v = self.u8();
+        crate::rt::require(v <= 1, "ERR_STATE");
+        v == 1
+    }
+    #[inline(never)]
+    pub fn var(&mut self) -> u128 {
+        self.0.var().unwrap_or_else(|| crate::rt::panic_str("ERR_STATE"))
+    }
+    pub fn var64(&mut self) -> u64 {
+        self.var() as u64
+    }
+    pub fn array<const N: usize>(&mut self) -> [u8; N] {
+        let mut out = [0u8; N];
+        for (o, b) in out.iter_mut().zip(self.take(N)) {
+            *o = *b;
+        }
+        out
+    }
+    #[inline(never)]
+    pub fn short(&mut self) -> String {
+        self.0.short().unwrap_or_else(|| crate::rt::panic_str("ERR_STATE"))
+    }
+    pub fn list<T>(&mut self, mut item: impl FnMut(&mut Self) -> T) -> Vec<T> {
+        let n = self.u8();
+        let mut out = Vec::new();
+        for _ in 0..n {
+            out.push(item(self));
+        }
+        out
+    }
+    pub fn opt<T>(&mut self, item: impl FnOnce(&mut Self) -> T) -> Option<T> {
+        self.flag().then(|| item(self))
+    }
+    pub fn finish(self) {
+        crate::rt::require(self.0.done(), "ERR_STATE");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn division_by_ten_matches_the_native_result() {
+        let mut v = u128::MAX;
+        for i in 0..2_000u128 {
+            assert_eq!(div10(v), (v / 10, (v % 10) as u8));
+            assert_eq!(decimal(v), v.to_string());
+            v = v.rotate_right(7).wrapping_mul(6364136223846793005) >> (i % 128);
+        }
+        for v in [0, 9, 10, 99, 100, u32::MAX as u128, u64::MAX as u128] {
+            assert_eq!(decimal(v), v.to_string());
+        }
+    }
 
     #[test]
     fn base58_round_trips_and_matches_reference() {

@@ -15,6 +15,7 @@ extern "C-unwind" {
     fn attached_deposit(balance_ptr: u64);
     fn sha256(value_len: u64, value_ptr: u64, register_id: u64);
     fn ed25519_verify(sig_len: u64, sig_ptr: u64, msg_len: u64, msg_ptr: u64, pub_key_len: u64, pub_key_ptr: u64) -> u64;
+    fn p256_verify(sig_len: u64, sig_ptr: u64, msg_len: u64, msg_ptr: u64, pub_key_len: u64, pub_key_ptr: u64) -> u64;
     fn value_return(value_len: u64, value_ptr: u64);
     fn panic_utf8(len: u64, ptr: u64) -> !;
     fn log_utf8(len: u64, ptr: u64);
@@ -41,6 +42,8 @@ extern "C-unwind" {
         function_names_len: u64,
         function_names_ptr: u64,
     );
+    fn promise_batch_action_deploy_contract(promise_index: u64, code_len: u64, code_ptr: u64);
+    fn promise_batch_action_use_global_contract(promise_index: u64, code_hash_len: u64, code_hash_ptr: u64);
     fn promise_batch_action_delete_key(promise_index: u64, public_key_len: u64, public_key_ptr: u64);
     fn promise_results_count() -> u64;
     fn promise_result(result_idx: u64, register_id: u64) -> u64;
@@ -117,6 +120,10 @@ pub fn sha256_array(data: &[u8]) -> [u8; 32] {
 
 pub fn verify_ed25519(signature: &[u8; 64], message: &[u8], key: &[u8; 32]) -> bool {
     unsafe { ed25519_verify(64, ptr(signature), message.len() as u64, ptr(message), 32, ptr(key)) == 1 }
+}
+
+pub fn verify_p256(signature: &[u8; 64], digest: &[u8; 32], key: &[u8; 33]) -> bool {
+    unsafe { p256_verify(64, ptr(signature), 32, ptr(digest), 33, ptr(key)) == 1 }
 }
 
 pub fn ret(bytes: &[u8]) {
@@ -233,6 +240,16 @@ impl Promise {
                 ptr(methods.as_bytes()),
             )
         };
+        self
+    }
+
+    pub fn deploy(self, code: &[u8]) -> Self {
+        unsafe { promise_batch_action_deploy_contract(self.0, code.len() as u64, ptr(code)) };
+        self
+    }
+
+    pub fn use_global(self, code_hash: &[u8; 32]) -> Self {
+        unsafe { promise_batch_action_use_global_contract(self.0, 32, ptr(code_hash)) };
         self
     }
 
