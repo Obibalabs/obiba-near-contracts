@@ -6,7 +6,7 @@ use near_workspaces::network::Sandbox;
 use near_workspaces::result::ExecutionFinalResult;
 use near_workspaces::types::{Gas, NearToken};
 use near_workspaces::{Account, AccountId, Contract, Worker};
-use obiba_account::{change_payload, passkey_payload, payment_payload, Change, Limits, ObibaAccount, Purpose};
+use obiba_account::{change_payload, payment_payload, recovery_payload, Change, Limits, ObibaAccount, Purpose};
 use obiba_common::codec::hex_encode;
 use obiba_common::json::Writer;
 use obiba_common::webauthn::{Assertion, PasskeyKey};
@@ -169,6 +169,7 @@ impl Env {
             desks: [0; 32],
             recovery_key: None,
             nonce: 0,
+            change_nonce: 0,
             passkeys: vec![],
             limits: Limits { daily: 0, max_op: None },
             pending_limits: None,
@@ -242,12 +243,13 @@ impl Env {
             intents: id(self.intents.id()),
             tokens: vec![],
             paused: false,
+            deposit_cap: 0,
         }
     }
 
     async fn approve_order(&self, o: &Order, key: u8) -> anyhow::Result<ExecutionFinalResult> {
         let d = self.treasury_config().order_digest(&self.business_bytes(), o);
-        let args = json!({"business": self.business, "approvals": [tap(key, &d)], "order": {
+        let args = json!({"business": self.business, "approvals": [tap(key, &d)], "guardian_sig": proof(1, &d), "order": {
             "order_id": hex_encode(&o.order_id), "token": o.token.as_str(), "root": hex_encode(&o.root), "line_count": o.line_count,
             "total": o.total.to_string(), "route": if o.route == Route::Direct { "direct" } else { "intents" },
             "accounts": o.accounts.iter().map(|a| a.as_str()).collect::<Vec<_>>(), "first_at_ns": o.first_at_ns.to_string(),
@@ -304,7 +306,7 @@ async fn setup() -> anyhow::Result<Env> {
     ok(&treasury
         .call("new")
         .args_json(json!({"network_id": "sandbox", "rp_id": RP, "governance": gov.id(), "operator": relay.id(), "guardian": ed_text(1),
-            "desks": [ed_text(2), ed_text(3)], "intents": intents.id(), "tokens": [usdc.id()]}))
+            "desks": [ed_text(2), ed_text(3)], "intents": intents.id(), "tokens": [usdc.id()], "deposit_cap": "1000000000"}))
         .transact()
         .await?);
     let user_id: AccountId = format!("u-1.{}", parent.id()).parse()?;
@@ -524,8 +526,9 @@ async fn upgrades_need_approval_and_keep_money_and_records() -> anyhow::Result<(
 #[tokio::test]
 async fn a_lost_phone_is_recovered_only_with_the_guardian_and_both_desks() -> anyhow::Result<()> {
     let e = setup().await?;
-    let d = e.digest(Purpose::BeginRecovery, &passkey_payload(0, &pk(50)));
-    let begin = |proofs: Value| call(&e.relay, e.user.id(), "begin_recovery", json!({"new_key": b64(&pk(50)), "proofs": proofs}));
+    let until = e.now().await? + DAY / 2 * 1_000_000_000;
+    let d = e.digest(Purpose::BeginRecovery, &recovery_payload(0, &pk(50), until));
+    let begin = |proofs: Value| call(&e.relay, e.user.id(), "begin_recovery", json!({"recovery": {"new_key": b64(&pk(50)), "expires_at_ns": until.to_string()}, "proofs": proofs}));
     refused(&begin(json!({"guardian": proof(1, &d)})).await?, "ERR_TWO_PROOFS_REQUIRED");
     let panel = |sigs: Value| json!({"keys": [ed_text(2), ed_text(3)], "sigs": sigs});
     refused(&begin(json!({"guardian": proof(1, &d), "desks": panel(json!([proof(1, &d), proof(3, &d)]))})).await?, "ERR_BAD_PROOF");

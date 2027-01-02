@@ -98,6 +98,7 @@ fn init(daily: u128) -> ObibaAccount {
         desks: set_hash(&TEAM.map(edk)),
         recovery_key: None,
         nonce: 0,
+        change_nonce: 0,
         passkeys: vec![pk(10)],
         limits: Limits { daily, max_op: None },
         pending_limits: None,
@@ -166,13 +167,13 @@ fn invoice_digest(c: &ObibaAccount, o: &Op, i: &SignedInvoice) -> [u8; 32] {
 }
 
 fn change(c: &mut ObibaAccount, x: Change, roles: &[u8]) {
-    let d = c.digest(Purpose::Change, &change_payload(c.nonce, &x));
+    let d = c.digest(Purpose::Change, &change_payload(c.change_nonce, &x));
     c.change(x, tap(10, &d), proofs(roles, &d));
 }
 
 fn recover(c: &mut ObibaAccount, new: u8, roles: &[u8]) {
-    let d = c.digest(Purpose::BeginRecovery, &passkey_payload(c.nonce, &pk(new)));
-    c.begin_recovery(pk(new), proofs(roles, &d));
+    let d = c.digest(Purpose::BeginRecovery, &recovery_payload(c.nonce, &pk(new), rt::now() + DAY_NS));
+    c.begin_recovery(pk(new), rt::now() + DAY_NS, proofs(roles, &d));
 }
 
 fn dispute(c: &mut ObibaAccount, phone: Option<u8>, roles: &[u8]) {
@@ -466,10 +467,10 @@ fn no_single_party_can_start_a_recovery() {
         fails("ERR_TWO_PROOFS_REQUIRED", || recover(&mut c.clone(), 50, &[role]));
     }
     fails("ERR_BAD_PROOF", || recover(&mut c.clone(), 50, &[GUARDIAN, RECOVERY_KEY]));
-    let d = c.digest(Purpose::BeginRecovery, &passkey_payload(0, &pk(50)));
+    let d = c.digest(Purpose::BeginRecovery, &recovery_payload(0, &pk(50), rt::now() + DAY_NS));
     let twice = Proofs(vec![sign(GUARDIAN, GUARDIAN, &d), sign(GUARDIAN, GUARDIAN, &d)], None);
-    fails("ERR_TWO_PROOFS_REQUIRED", || c.clone().begin_recovery(pk(50), twice));
-    fails("ERR_BAD_PROOF", || c.clone().begin_recovery(pk(50), Proofs(vec![sign(GUARDIAN, GUARDIAN, &d)], quorum([Some(2), Some(GUARDIAN)], &d))));
+    fails("ERR_TWO_PROOFS_REQUIRED", || c.clone().begin_recovery(pk(50), rt::now() + DAY_NS, twice));
+    fails("ERR_BAD_PROOF", || c.clone().begin_recovery(pk(50), rt::now() + DAY_NS, Proofs(vec![sign(GUARDIAN, GUARDIAN, &d)], quorum([Some(2), Some(GUARDIAN)], &d))));
     change(&mut c, Change::SetRecoveryKey(Some(edk(RECOVERY_KEY))), &[GUARDIAN]);
     fails("ERR_TWO_PROOFS_REQUIRED", || recover(&mut c.clone(), 50, &[RECOVERY_KEY]));
     for pair in [[GUARDIAN, DESKS], [GUARDIAN, RECOVERY_KEY], [DESKS, RECOVERY_KEY]] {
@@ -541,10 +542,10 @@ fn a_second_recovery_is_stopped_by_the_customer_with_an_independent_party() {
 #[test]
 fn a_recovery_cannot_be_replayed_after_it_was_cancelled() {
     let mut c = setup();
-    let d = c.digest(Purpose::BeginRecovery, &passkey_payload(0, &pk(50)));
-    c.begin_recovery(pk(50), proofs(&[GUARDIAN, DESKS], &d));
+    let d = c.digest(Purpose::BeginRecovery, &recovery_payload(0, &pk(50), rt::now() + DAY_NS));
+    c.begin_recovery(pk(50), rt::now() + DAY_NS, proofs(&[GUARDIAN, DESKS], &d));
     dispute(&mut c, Some(10), &[]);
-    fails("ERR_BAD_PROOF", || c.clone().begin_recovery(pk(50), proofs(&[GUARDIAN, DESKS], &d)));
+    fails("ERR_BAD_PROOF", || c.clone().begin_recovery(pk(50), rt::now() + DAY_NS, proofs(&[GUARDIAN, DESKS], &d)));
 }
 
 #[test]
@@ -563,7 +564,7 @@ fn a_stolen_guardian_can_be_replaced_at_once_with_the_desks() {
     change(&mut c, Change::SetGuardian(edk(9)), &[DESKS]);
     assert_eq!(c.guardian, edk(9));
     let x = Change::SetDesks([9, 21].map(edk));
-    let d = c.digest(Purpose::Change, &change_payload(c.nonce, &x));
+    let d = c.digest(Purpose::Change, &change_payload(c.change_nonce, &x));
     fails("ERR_KEY_NOT_INDEPENDENT", || c.change(x, tap(10, &d), Proofs(vec![sign(GUARDIAN, 9, &d)], None)));
 }
 
@@ -718,9 +719,9 @@ fn internal_calls_are_private() {
 }
 
 fn recover_with(c: &mut ObibaAccount, guardian: bool, signers: [Option<u8>; 2]) {
-    let d = c.digest(Purpose::BeginRecovery, &passkey_payload(c.nonce, &pk(50)));
+    let d = c.digest(Purpose::BeginRecovery, &recovery_payload(c.nonce, &pk(50), rt::now() + DAY_NS));
     let own = if guardian { vec![sign(GUARDIAN, GUARDIAN, &d)] } else { vec![] };
-    c.begin_recovery(pk(50), Proofs(own, quorum(signers, &d)));
+    c.begin_recovery(pk(50), rt::now() + DAY_NS, Proofs(own, quorum(signers, &d)));
 }
 
 #[test]
@@ -742,10 +743,10 @@ fn neither_desk_alone_nor_both_without_the_guardian_can_take_an_account() {
 #[test]
 fn a_made_up_team_is_refused() {
     let mut c = setup();
-    let d = c.digest(Purpose::BeginRecovery, &passkey_payload(0, &pk(50)));
+    let d = c.digest(Purpose::BeginRecovery, &recovery_payload(0, &pk(50), rt::now() + DAY_NS));
     for keys in [[30, 31], [21, 2], [2, 2]] {
         let q = QuorumProof { keys: keys.map(edk), sigs: keys.map(|n| Some(sign(0, n, &d).1)) };
-        fails("ERR_UNKNOWN_DESKS", || c.begin_recovery(pk(50), Proofs(vec![sign(GUARDIAN, GUARDIAN, &d)], Some(q))));
+        fails("ERR_UNKNOWN_DESKS", || c.begin_recovery(pk(50), rt::now() + DAY_NS, Proofs(vec![sign(GUARDIAN, GUARDIAN, &d)], Some(q))));
     }
 }
 
@@ -754,8 +755,8 @@ fn one_key_never_counts_as_two_parties() {
     let mut c = setup();
     change(&mut c, Change::SetGuardian(edk(2)), &[DESKS]);
     let begin = |c: &mut ObibaAccount, signers| {
-        let d = c.digest(Purpose::BeginRecovery, &passkey_payload(c.nonce, &pk(50)));
-        c.begin_recovery(pk(50), Proofs(vec![sign(GUARDIAN, 2, &d)], quorum(signers, &d)));
+        let d = c.digest(Purpose::BeginRecovery, &recovery_payload(c.nonce, &pk(50), rt::now() + DAY_NS));
+        c.begin_recovery(pk(50), rt::now() + DAY_NS, Proofs(vec![sign(GUARDIAN, 2, &d)], quorum(signers, &d)));
     };
     fails("ERR_BOTH_DESKS_REQUIRED", || begin(&mut c.clone(), [Some(2), Some(21)]));
 }
@@ -769,4 +770,52 @@ fn a_compromised_desk_can_be_replaced_and_loses_its_say() {
         fails("ERR_KEY_NOT_INDEPENDENT", || change(&mut c.clone(), Change::SetDesks(keys.map(edk)), &[GUARDIAN]));
     }
     fails("ERR_GUARDIAN_REQUIRED", || change(&mut c.clone(), Change::SetDesks([31, 21].map(edk)), &[]));
+}
+
+#[test]
+fn a_stolen_phone_cannot_spoil_a_signed_recovery_with_other_changes() {
+    let mut c = setup();
+    let d = c.digest(Purpose::BeginRecovery, &recovery_payload(c.nonce, &pk(50), rt::now() + DAY_NS));
+    change(&mut c, Change::CancelPending, &[]);
+    change(&mut c, Change::Limits { daily: LIMIT, max_op: None }, &[]);
+    c.begin_recovery(pk(50), rt::now() + DAY_NS, proofs(&[GUARDIAN, DESKS], &d));
+    dispute(&mut c, Some(10), &[]);
+    fails("ERR_BAD_PROOF", || c.begin_recovery(pk(50), rt::now() + DAY_NS, proofs(&[GUARDIAN, DESKS], &d)));
+}
+
+#[test]
+fn a_plain_transfer_cannot_strand_money_in_our_contracts() {
+    let mut c = setup();
+    for receiver in ["intents.near", "pay.obiba.near"] {
+        let mut o = op(1, 100, T0);
+        o.receiver = id(receiver);
+        fails("ERR_RECEIVER", || pay(&mut c, &o, &[]));
+    }
+}
+
+#[test]
+fn an_old_recovery_approval_cannot_be_used() {
+    let c = setup();
+    let last = T0 + RECOVERY_APPROVAL_TTL_NS;
+    let begin = |expires: u64, signed: u64| {
+        let d = c.digest(Purpose::BeginRecovery, &recovery_payload(0, &pk(50), signed));
+        c.clone().begin_recovery(pk(50), expires, proofs(&[GUARDIAN, DESKS], &d));
+    };
+    at(T0);
+    fails("ERR_EXPIRED", || begin(last + 1, last + 1));
+    fails("ERR_BAD_PROOF", || begin(last, last - 1));
+    at(last);
+    fails("ERR_EXPIRED", || begin(last, last));
+    at(last - 1);
+    begin(last, last);
+}
+
+#[test]
+fn freezing_does_not_spoil_a_signed_recovery() {
+    let mut c = setup();
+    let d = c.digest(Purpose::BeginRecovery, &recovery_payload(0, &pk(50), rt::now() + DAY_NS));
+    let until = rt::now() + DAY_NS;
+    let f = c.digest(Purpose::Freeze, &time_payload(0, until));
+    c.freeze(until, proofs(&[GUARDIAN], &f));
+    c.begin_recovery(pk(50), rt::now() + DAY_NS, proofs(&[GUARDIAN, DESKS], &d));
 }

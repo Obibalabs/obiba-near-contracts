@@ -1,7 +1,7 @@
 use base64::Engine;
 use near_sdk::test_utils::VMContextBuilder;
 use near_sdk::testing_env;
-use obiba_account::{change_payload, passkey_payload, payment_payload, time_payload, Change, Limits, ObibaAccount, Purpose};
+use obiba_account::{change_payload, passkey_payload, payment_payload, recovery_payload, time_payload, Change, Limits, ObibaAccount, Purpose};
 use obiba_common::codec::hex_encode;
 use obiba_common::json::Reader;
 use obiba_common::webauthn::PasskeyKey;
@@ -55,6 +55,7 @@ fn account() -> ObibaAccount {
         desks: [0; 32],
         recovery_key: None,
         nonce: 0,
+        change_nonce: 0,
         passkeys: vec![],
         limits: Limits { daily: 0, max_op: None },
         pending_limits: None,
@@ -136,6 +137,7 @@ fn treasury() -> Value {
         intents: "intents.near".parse().unwrap(),
         tokens: vec![],
         paused: false,
+        deposit_cap: 0,
     };
     let business = c.business_id(&point(20), &[1; 16]);
     let order = |route: &str, accounts: Value| {
@@ -156,16 +158,19 @@ fn treasury() -> Value {
         (json!({"type": "resume_order", "order_id": id}), MemberAction::ResumeOrder([2; 16])),
         (json!({"type": "set_policy", "members": member_json, "threshold": 2}), MemberAction::SetPolicy(members, 2)),
         (json!({"type": "dispute_recovery"}), MemberAction::DisputeRecovery),
+        (json!({"type": "set_limit", "daily_limit": "2500000000"}), MemberAction::SetLimit(2_500_000_000)),
+        (json!({"type": "unfreeze"}), MemberAction::Unfreeze),
     ]
     .into_iter()
     .map(|(j, a)| json!({"nonce": "9", "action": j, "digest": hex_encode(&c.action_digest(&business, 9, &a))}))
     .collect();
-    let recovery: Vec<Value> = [false, true]
+    let until = 1_800_000_000_000_000_000u64;
+    let recovery: Vec<Value> = [Some(until), None]
         .into_iter()
-        .map(|cancel| json!({"nonce": "9", "cancel": cancel, "digest": hex_encode(&c.recovery_digest(&business, 9, &point(20), &point(22), cancel))}))
+        .map(|e| json!({"nonce": "9", "cancel": e.is_none(), "expires_at_ns": e.map(|e| e.to_string()), "digest": hex_encode(&c.recovery_digest(&business, 9, &point(20), &point(22), e))}))
         .collect();
     json!({"contract": TREASURY, "founder": b64(&point(20)), "salt": "01".repeat(16), "business": hex_encode(&business), "orders": orders,
-        "actions": actions, "recovery": {"old_key": b64(&point(20)), "new_key": b64(&point(22)), "cases": recovery}, "lists": lists()})
+        "actions": actions, "recovery": {"old_key": b64(&point(20)), "new_key": b64(&point(22)), "cases": recovery}, "freeze": {"until_ns": until.to_string(), "digest": hex_encode(&c.freeze_digest(&business, until))}, "lists": lists()})
 }
 
 fn lists() -> Vec<Value> {
@@ -199,10 +204,12 @@ fn the_published_approval_values_match_the_contracts() {
     on(ACCOUNT);
     let c = account();
     let time = |p: Purpose| hex_encode(&c.digest(p, &time_payload(8, 1_800_000_000_000_000_000)));
-    let key = |p: Purpose| hex_encode(&c.digest(p, &passkey_payload(8, &point(50))));
+    let until = 1_800_000_000_000_000_000u64;
     let v = json!({
         "network_id": NETWORK, "account": ACCOUNT, "pay_contract": PAY, "payments": payments(), "changes": changes(),
-        "recovery": {"nonce": "8", "new_key": b64(&point(50)), "begin": key(Purpose::BeginRecovery), "cancel": key(Purpose::CancelRecovery)},
+        "recovery": {"nonce": "8", "new_key": b64(&point(50)), "expires_at_ns": until.to_string(),
+            "begin": hex_encode(&c.digest(Purpose::BeginRecovery, &recovery_payload(8, &point(50), until))),
+            "cancel": hex_encode(&c.digest(Purpose::CancelRecovery, &passkey_payload(8, &point(50))))},
         "guardian": {"nonce": "8", "until_ns": "1800000000000000000", "freeze": time(Purpose::Freeze),
             "veto": hex_encode(&c.digest(Purpose::Veto, &time_payload(8, 0)))},
         "treasury": treasury(),

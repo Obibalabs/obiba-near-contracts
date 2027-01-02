@@ -13,6 +13,7 @@ extern "C-unwind" {
     fn input(register_id: u64);
     fn block_timestamp() -> u64;
     fn attached_deposit(balance_ptr: u64);
+    fn storage_usage() -> u64;
     fn sha256(value_len: u64, value_ptr: u64, register_id: u64);
     fn ed25519_verify(sig_len: u64, sig_ptr: u64, msg_len: u64, msg_ptr: u64, pub_key_len: u64, pub_key_ptr: u64) -> u64;
     fn p256_verify(sig_len: u64, sig_ptr: u64, msg_len: u64, msg_ptr: u64, pub_key_len: u64, pub_key_ptr: u64) -> u64;
@@ -135,6 +136,10 @@ pub fn read(key: &[u8]) -> Option<Vec<u8>> {
         1 => Some(read_reg()),
         _ => None,
     }
+}
+
+pub fn stored_bytes() -> u64 {
+    unsafe { storage_usage() }
 }
 
 pub fn write(key: &[u8], value: &[u8]) {

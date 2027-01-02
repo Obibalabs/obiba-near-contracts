@@ -10,9 +10,9 @@
 
 Crypto gives you custody but no safety net. Banks give you a safety net but take custody. **Obiba gives you both.** Your money sits in your own NEAR account, and the rules that protect it live on-chain, enforced on every payment.
 
-|             **0**              |             **12 h**             |             **2 of 3**              |             **1%**              |
+|             **0**              |             **12 h**             |             **2 of 3**              |              **189**              |
 | :----------------------------: | :------------------------------: | :---------------------------------: | :-------------------------------: |
-| access keys on a user account  | wait before a recovery completes | signers to change the shared rules  | highest fee the contract allows |
+| access keys on a user account  | wait before a recovery completes | signers to change the shared rules  | tests, 5 full runs on a local chain |
 
 ## Live on NEAR mainnet
 
@@ -69,7 +69,7 @@ flowchart LR
 ```bash
 ./build.sh                                                     # rustc 1.96.0 + wasm-opt 133
 (cd mock-ft && cargo near build non-reproducible-wasm --no-abi)
-cargo test --workspace -- --test-threads=2
+cargo test --workspace -- --test-threads=2                    # 189 tests
 ```
 
 ---
@@ -337,9 +337,26 @@ Account purposes: `Payment`, `Change`, `BeginRecovery`, `CancelRecovery`, `Freez
 <details>
 <summary><b>Build, test and deploy</b></summary>
 
-**Build** with Rust 1.96.0 (`wasm32v1-none` target) and wasm-opt 133. `build.sh` refuses other versions so every build is reproducible.
+**Build** with Rust 1.96.0 (`wasm32v1-none` target) and wasm-opt 133. `build.sh` refuses other versions so the hashes stay reproducible:
 
-**Test** with unit tests, property tests, signed vectors and real wasm on near-sandbox.
+| Contract                | Size         | sha256                                                             |
+| ----------------------- | ------------ | ------------------------------------------------------------------ |
+| `obiba_account.wasm`    | 63,343 bytes | `f8f82f35ce83f87c07b69be72c5dec8457d9799ec8b78cb744e30b94d6751bcd` |
+| `obiba_pay.wasm`        | 45,606 bytes | `e2553d9863ad91230288e5525f96ec7a6a0ca13f23ea7a8a94bb890c80fb5c2c` |
+| `obiba_treasury.wasm`   | 78,112 bytes | `7ad438b8ad5d2a63348bc0f1c69112e2ee84ea2c15c00901fd2ee76b4801f089` |
+| `obiba_governance.wasm` | 37,366 bytes | `8836c52b33ab60dae2b813140bbf44f9f4041a0eada50cfc46c153be6b34d2cd` |
+
+**Test:**
+
+| Suite                                                          | Tests |
+| -------------------------------------------------------------- | ----- |
+| `obiba-common` (codecs, spend window, property tests, vectors) | 26    |
+| `obiba-account`                                                | 38    |
+| `obiba-pay`                                                    | 39    |
+| `obiba-treasury`                                               | 38    |
+| `obiba-governance`                                             | 42    |
+| Signed approval vectors                                        | 1     |
+| Sandbox (real wasm on near-sandbox)                            | 5     |
 
 The sandbox tests cover five full journeys: a customer payment, invoice and payroll run; governance changes and pauses; standby signers taking over; upgrades that keep money and records; and moving an account to a new phone.
 

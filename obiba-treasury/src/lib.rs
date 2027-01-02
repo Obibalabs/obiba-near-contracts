@@ -5,11 +5,11 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use obiba_common::codec::{b64_encode, hex_decode, hex_encode, BorshWriter, ByteReader};
 use obiba_common::entry::{args, object, one};
-use obiba_common::json::{set, Reader, Writer, R};
+use obiba_common::json::{set, set_opt, Reader, Writer, R};
 use obiba_common::quorum::{assert_independent, read_keys, set_hash, QuorumProof};
 use obiba_common::rt::{self, require, Promise};
 use obiba_common::webauthn::{read_key, Assertion, PasskeyKey};
-use obiba_common::{ed25519_key, emit, signature_bytes, upgrade, AccountId, Base64VecU8, PublicKey, HOUR_NS, MAX_TOKENS};
+use obiba_common::{ed25519_key, emit, signature_bytes, upgrade, AccountId, Base64VecU8, PublicKey, SpendWindow, HOUR_NS, MAX_TOKENS, U64};
 
 const TGAS: u64 = 1_000_000_000_000;
 pub const DAY_NS: u64 = 24 * HOUR_NS;
@@ -27,8 +27,13 @@ pub const RUN_WINDOW_NS: u64 = 7 * DAY_NS;
 pub const RECOVERY_DELAY_NS: u64 = 12 * HOUR_NS;
 pub const REPEAT_RECOVERY_DELAY_NS: u64 = 7 * DAY_NS;
 pub const REPEAT_WINDOW_NS: u64 = 30 * DAY_NS;
+pub const RECOVERY_APPROVAL_TTL_NS: u64 = 2 * DAY_NS;
+pub const RAISE_DELAY_NS: u64 = DAY_NS;
+pub const MAX_FREEZE_NS: u64 = 3 * DAY_NS;
+pub const FREEZE_COOLDOWN_NS: u64 = 7 * DAY_NS;
 pub const APPROVER: u8 = 1;
 pub const ADMIN: u8 = 2;
+pub const STORAGE_BYTE_COST: u128 = 10_000_000_000_000_000_000;
 const STATE_KEY: &[u8] = b"s";
 
 pub type Id = [u8; 16];
@@ -50,6 +55,7 @@ pub struct Config {
     pub intents: AccountId,
     pub tokens: Vec<AccountId>,
     pub paused: bool,
+    pub deposit_cap: u128,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,8 +78,14 @@ pub struct Business {
     pub threshold: u8,
     pub policy_version: u32,
     pub nonce: u64,
+    pub action_nonce: u64,
     pub recovery: Option<Recovery>,
     pub last_dispute_ns: u64,
+    pub daily_limit: u128,
+    pub pending_limit: Option<(u128, u64)>,
+    pub window: SpendWindow,
+    pub frozen_until_ns: u64,
+    pub last_freeze_ns: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -142,6 +154,8 @@ pub enum MemberAction {
     ResumeOrder(Id),
     SetPolicy(Vec<Member>, u8),
     DisputeRecovery,
+    SetLimit(u128),
+    Unfreeze,
 }
 
 fn route_from(v: u8) -> Option<Route> {
@@ -185,7 +199,7 @@ impl Config {
         w.opt_str(self.operator.as_ref().map(|a| a.as_str()));
         w.bytes(self.guardian.as_bytes()).raw(&self.desks).str(self.intents.as_str());
         write_list(&mut w, &self.tokens);
-        w.u8(self.paused as u8);
+        w.u8(self.paused as u8).u128(self.deposit_cap);
         w.0
     }
 
@@ -204,6 +218,7 @@ impl Config {
             intents: AccountId::from_trusted(r.string()?),
             tokens: read_list(&mut r)?,
             paused: r.bool()?,
+            deposit_cap: r.u128()?,
         };
         r.done().then_some(v)
     }
@@ -213,11 +228,21 @@ impl Business {
     fn encode(&self) -> Vec<u8> {
         let mut w = BorshWriter::new();
         write_members(&mut w, &self.members);
-        w.u8(self.threshold).u32(self.policy_version).u64(self.nonce).u64(self.last_dispute_ns);
+        w.u8(self.threshold).u32(self.policy_version).u64(self.nonce).u64(self.action_nonce).u64(self.last_dispute_ns);
         match &self.recovery {
             Some(r) => w.u8(1).raw(&r.old_key).raw(&r.new_key).u64(r.at_ns).u8(r.repeat as u8),
             None => w.u8(0),
         };
+        w.var(self.daily_limit);
+        match self.pending_limit {
+            Some((limit, at)) => w.u8(1).var(limit).u64(at),
+            None => w.u8(0),
+        };
+        w.var(self.window.hour.0 as u128).u8(self.window.entries.len() as u8);
+        for (hour, amount) in &self.window.entries {
+            w.var(*hour as u128).var(*amount);
+        }
+        w.var(self.frozen_until_ns as u128).var(self.last_freeze_ns as u128);
         w.0
     }
 
@@ -232,13 +257,39 @@ impl Business {
             threshold: r.u8()?,
             policy_version: r.u32()?,
             nonce: r.u64()?,
+            action_nonce: r.u64()?,
             last_dispute_ns: r.u64()?,
             recovery: match r.u8()? {
                 0 => None,
                 _ => Some(Recovery { old_key: arr(&mut r)?, new_key: arr(&mut r)?, at_ns: r.u64()?, repeat: r.bool()? }),
             },
+            daily_limit: r.var()?,
+            pending_limit: match r.u8()? {
+                0 => None,
+                _ => Some((r.var()?, r.u64()?)),
+            },
+            window: {
+                let hour = U64(r.var64()?);
+                let mut entries = Vec::new();
+                for _ in 0..r.u8()? {
+                    entries.push((r.var64()?, r.var()?));
+                }
+                SpendWindow { entries, hour }
+            },
+            frozen_until_ns: r.var64()?,
+            last_freeze_ns: r.var64()?,
         };
         r.done().then_some(v)
+    }
+
+    fn assert_not_frozen(&self) {
+        require(rt::now() >= self.frozen_until_ns, "ERR_FROZEN");
+    }
+
+    fn apply_pending_limit(&mut self) {
+        if let Some((limit, _)) = self.pending_limit.take_if(|(_, at)| rt::now() >= *at) {
+            self.daily_limit = limit;
+        }
     }
 
     fn roles_of(&self, key: &PasskeyKey) -> u8 {
@@ -381,6 +432,8 @@ impl MemberAction {
                 w.u8(*threshold)
             }
             MemberAction::DisputeRecovery => w.u8(4),
+            MemberAction::SetLimit(daily) => w.u8(5).u128(*daily),
+            MemberAction::Unfreeze => w.u8(6),
         };
     }
 }
@@ -559,9 +612,15 @@ impl Config {
         rt::sha256_array(&w.0)
     }
 
-    pub fn recovery_digest(&self, business: &Id, nonce: u64, old: &PasskeyKey, new: &PasskeyKey, cancel: bool) -> [u8; 32] {
-        let mut w = self.preimage("obiba-recovery/v1", business);
-        w.u64(nonce).raw(old).raw(new).u8(cancel as u8);
+    pub fn recovery_digest(&self, business: &Id, nonce: u64, old: &PasskeyKey, new: &PasskeyKey, expires_at_ns: Option<u64>) -> [u8; 32] {
+        let mut w = self.preimage("obiba-recovery/v2", business);
+        w.u64(nonce).raw(old).raw(new).u64(expires_at_ns.unwrap_or(0));
+        rt::sha256_array(&w.0)
+    }
+
+    pub fn freeze_digest(&self, business: &Id, until_ns: u64) -> [u8; 32] {
+        let mut w = self.preimage("obiba-freeze/v1", business);
+        w.u64(until_ns);
         rt::sha256_array(&w.0)
     }
 
@@ -584,8 +643,14 @@ impl Config {
             threshold: 1,
             policy_version: 1,
             nonce: 0,
+            action_nonce: 0,
             recovery: None,
             last_dispute_ns: 0,
+            daily_limit: 0,
+            pending_limit: None,
+            window: SpendWindow::default(),
+            frozen_until_ns: 0,
+            last_freeze_ns: 0,
         });
         emit("business_registered", &object(|w| {
             w.key("business").str(&hex_encode(&id));
@@ -598,6 +663,9 @@ impl Config {
         let Some(id) = business.filter(|id| !self.paused && self.tokens.contains(token) && rt::has(&key(b'b', &[id]))) else {
             return amount;
         };
+        if read_amount(&total_key(token)).checked_add(amount).is_none_or(|held| held > self.deposit_cap) {
+            return amount;
+        }
         add_amount(&balance_key(&id, token), amount);
         add_amount(&total_key(token), amount);
         emit("deposited", &object(|w| {
@@ -606,10 +674,12 @@ impl Config {
         0
     }
 
-    pub fn approve_order(&self, business: Id, order: Order, approvals: Vec<Assertion>) {
+    pub fn approve_order(&self, business: Id, order: Order, approvals: Vec<Assertion>, guardian: Option<Base64VecU8>) {
         self.assert_live();
+        let stored = rt::stored_bytes();
         let t = rt::now();
-        let b = load_business(&business);
+        let mut b = load_business(&business);
+        b.assert_not_frozen();
         require(b.recovery.is_none(), "ERR_RECOVERY_ACTIVE");
         require(order.policy_version == b.policy_version, "ERR_STALE_POLICY");
         require(self.tokens.contains(&order.token), "ERR_TOKEN_NOT_ACCEPTED");
@@ -632,10 +702,22 @@ impl Config {
             }
         }
         require(!rt::has(&order_key(&business, &order.order_id)), "ERR_ORDER_EXISTS");
-        let count = self.signers(&b, &self.order_digest(&business, &order), &approvals, APPROVER);
+        let digest = self.order_digest(&business, &order);
+        let count = self.signers(&b, &digest, &approvals, APPROVER);
         require(count >= b.threshold as usize, "ERR_NOT_ENOUGH_APPROVALS");
+        let cosigned = self.cosigned(&digest, &guardian);
+        let amount = order.total.checked_mul(order.max_runs as u128).unwrap_or_else(|| rt::panic_str("ERR_ORDER"));
+        b.apply_pending_limit();
+        b.window.roll(SpendWindow::hour_of(t));
+        let within = b.window.spent().checked_add(amount).is_some_and(|spent| spent <= b.daily_limit);
+        require(within || cosigned, "ERR_GUARDIAN_REQUIRED");
+        b.window.add(amount);
+        save_business(&business, &b);
         order_event("order_approved", &business, &order.order_id, 0);
         save_order(&business, &StoredOrder { next_at_ns: order.first_at_ns, order, state: OrderState::Active, runs: 0, run: None });
+        let sponsored = self.operator.as_ref() == Some(&rt::predecessor());
+        let cost = if sponsored { 0 } else { rt::stored_bytes().saturating_sub(stored) as u128 * STORAGE_BYTE_COST };
+        require(rt::deposit() >= cost, "ERR_STORAGE_DEPOSIT");
     }
 
     pub fn open_run(&self, business: Id, order_id: Id) {
@@ -643,7 +725,9 @@ impl Config {
         let t = rt::now();
         let mut o = load_order(&business, &order_id);
         require(o.state == OrderState::Active, "ERR_ORDER_NOT_ACTIVE");
-        require(o.order.policy_version == load_business(&business).policy_version, "ERR_STALE_POLICY");
+        let b = load_business(&business);
+        b.assert_not_frozen();
+        require(o.order.policy_version == b.policy_version, "ERR_STALE_POLICY");
         require(o.run.is_none(), "ERR_RUN_OPEN");
         require(o.runs < o.order.max_runs, "ERR_NO_RUNS_LEFT");
         require(t >= o.next_at_ns, "ERR_NOT_DUE");
@@ -666,7 +750,9 @@ impl Config {
         self.assert_live();
         let o = load_order(business, order_id);
         require(o.state == OrderState::Active, "ERR_ORDER_NOT_ACTIVE");
-        require(o.order.policy_version == load_business(business).policy_version, "ERR_STALE_POLICY");
+        let b = load_business(business);
+        b.assert_not_frozen();
+        require(o.order.policy_version == b.policy_version, "ERR_STALE_POLICY");
         require(o.order.route == route, "ERR_ROUTE");
         let run = o.run.as_ref().unwrap_or_else(|| rt::panic_str("ERR_NO_RUN"));
         require(rt::now() < run.expires_at_ns, "ERR_EXPIRED");
@@ -773,12 +859,13 @@ impl Config {
         rt::remove(&order_key(&business, &order_id));
     }
 
-    pub fn member_action(&self, business: Id, action: MemberAction, approvals: Vec<Assertion>) {
+    pub fn member_action(&self, business: Id, action: MemberAction, approvals: Vec<Assertion>, guardian: Option<Base64VecU8>) {
         let mut b = load_business(&business);
-        let digest = self.action_digest(&business, b.nonce, &action);
+        let digest = self.action_digest(&business, b.action_nonce, &action);
         let count = self.signers(&b, &digest, &approvals, APPROVER | ADMIN);
         require(count > 0, "ERR_NOT_ENOUGH_APPROVALS");
-        b.nonce += 1;
+        let cosigned = self.cosigned(&digest, &guardian);
+        b.action_nonce += 1;
         let full = count >= b.threshold as usize;
         match action {
             MemberAction::PauseOrder(id) => self.set_order_state(&business, &id, OrderState::Active, OrderState::Paused),
@@ -795,6 +882,8 @@ impl Config {
             MemberAction::SetPolicy(members, threshold) => {
                 self.assert_live();
                 require(full && approvals.iter().any(|a| b.roles_of(&a.key) & ADMIN != 0), "ERR_NOT_ENOUGH_APPROVALS");
+                require(cosigned, "ERR_GUARDIAN_REQUIRED");
+                b.assert_not_frozen();
                 require(b.recovery.is_none(), "ERR_RECOVERY_ACTIVE");
                 check_policy(&members, threshold);
                 b.members = members;
@@ -802,6 +891,30 @@ impl Config {
                 b.policy_version += 1;
                 emit("policy_changed", &object(|w| {
                     w.key("business").str(&hex_encode(&business)).key("version").uint(b.policy_version as u128);
+                }));
+            }
+            MemberAction::SetLimit(daily) => {
+                b.apply_pending_limit();
+                if daily <= b.daily_limit {
+                    b.daily_limit = daily;
+                    b.pending_limit = None;
+                } else {
+                    self.assert_live();
+                    require(full && approvals.iter().any(|a| b.roles_of(&a.key) & ADMIN != 0), "ERR_NOT_ENOUGH_APPROVALS");
+                    require(cosigned, "ERR_GUARDIAN_REQUIRED");
+                    b.assert_not_frozen();
+                    require(b.recovery.is_none(), "ERR_RECOVERY_ACTIVE");
+                    b.pending_limit = Some((daily, rt::now() + RAISE_DELAY_NS));
+                }
+                emit("limit_changed", &object(|w| {
+                    w.key("business").str(&hex_encode(&business)).u128("daily_limit", daily).key("scheduled").bool(b.pending_limit.is_some());
+                }));
+            }
+            MemberAction::Unfreeze => {
+                require(cosigned, "ERR_GUARDIAN_REQUIRED");
+                b.frozen_until_ns = 0;
+                emit("business_unfrozen", &object(|w| {
+                    w.key("business").str(&hex_encode(&business));
                 }));
             }
             MemberAction::DisputeRecovery => {
@@ -837,20 +950,43 @@ impl Config {
         require(ok, error);
     }
 
+    fn cosigned(&self, digest: &[u8; 32], sig: &Option<Base64VecU8>) -> bool {
+        if let Some(s) = sig {
+            self.check_key(&self.guardian, digest, s, "ERR_BAD_GUARDIAN_SIGNATURE");
+        }
+        sig.is_some()
+    }
+
+    pub fn freeze_business(&self, business: Id, until_ns: u64, guardian: Base64VecU8) {
+        let t = rt::now();
+        let mut b = load_business(&business);
+        require(until_ns > t && until_ns <= t + MAX_FREEZE_NS, "ERR_FREEZE_WINDOW");
+        require(b.last_freeze_ns == 0 || t >= b.last_freeze_ns + FREEZE_COOLDOWN_NS, "ERR_FREEZE_COOLDOWN");
+        self.cosigned(&self.freeze_digest(&business, until_ns), &Some(guardian));
+        b.frozen_until_ns = until_ns;
+        b.last_freeze_ns = t;
+        b.pending_limit = None;
+        save_business(&business, &b);
+        emit("business_frozen", &object(|w| {
+            w.key("business").str(&hex_encode(&business)).u128("until_ns", until_ns as u128);
+        }));
+    }
+
     fn check_desks(&self, digest: &[u8; 32], proof: &QuorumProof) {
         proof.check(&self.desks, digest, &[guardian_bytes(&self.guardian)]);
     }
 
-    pub fn begin_recovery(&self, business: Id, old_key: PasskeyKey, new_key: PasskeyKey, guardian_sig: Base64VecU8, desks: QuorumProof) {
+    pub fn begin_recovery(&self, business: Id, old_key: PasskeyKey, new_key: PasskeyKey, expires_at_ns: u64, guardian_sig: Base64VecU8, desks: QuorumProof) {
         self.assert_live();
         let mut b = load_business(&business);
         require(b.recovery.is_none(), "ERR_RECOVERY_ACTIVE");
         require(b.roles_of(&old_key) != 0 && b.roles_of(&new_key) == 0, "ERR_MEMBER");
-        let digest = self.recovery_digest(&business, b.nonce, &old_key, &new_key, false);
+        let t = rt::now();
+        require(expires_at_ns > t && expires_at_ns <= t + RECOVERY_APPROVAL_TTL_NS, "ERR_EXPIRED");
+        let digest = self.recovery_digest(&business, b.nonce, &old_key, &new_key, Some(expires_at_ns));
         self.check_key(&self.guardian, &digest, &guardian_sig, "ERR_BAD_GUARDIAN_SIGNATURE");
         self.check_desks(&digest, &desks);
         b.nonce += 1;
-        let t = rt::now();
         let repeat = b.last_dispute_ns != 0 && t < b.last_dispute_ns + REPEAT_WINDOW_NS;
         let at_ns = t + if repeat { REPEAT_RECOVERY_DELAY_NS } else { RECOVERY_DELAY_NS };
         b.recovery = Some(Recovery { old_key, new_key, at_ns, repeat });
@@ -863,7 +999,7 @@ impl Config {
     pub fn desks_cancel(&self, business: Id, desks: QuorumProof) {
         let mut b = load_business(&business);
         let r = b.recovery.take().unwrap_or_else(|| rt::panic_str("ERR_NO_RECOVERY"));
-        let digest = self.recovery_digest(&business, b.nonce, &r.old_key, &r.new_key, true);
+        let digest = self.recovery_digest(&business, b.nonce, &r.old_key, &r.new_key, None);
         self.check_desks(&digest, &desks);
         b.nonce += 1;
         save_business(&business, &b);
@@ -881,6 +1017,7 @@ impl Config {
             m.key = r.new_key;
         }
         b.policy_version += 1;
+        b.pending_limit = None;
         save_business(&business, &b);
         emit("recovery_completed", &object(|w| {
             w.key("business").str(&hex_encode(&business)).key("version").uint(b.policy_version as u128);
@@ -921,23 +1058,24 @@ fn business_and<T>(field: &str, f: impl Fn(&mut Reader) -> R<T>) -> (Id, T) {
     })
 }
 
-fn signed<T>(field: &str, f: impl Fn(&mut Reader) -> R<T>) -> (Id, T, Vec<Assertion>) {
+fn signed<T>(field: &str, f: impl Fn(&mut Reader) -> R<T>) -> (Id, T, Vec<Assertion>, Option<Base64VecU8>) {
     args(|r| {
-        let (mut b, mut v, mut a) = (None, None, None);
+        let (mut b, mut v, mut a, mut g) = (None, None, None, None);
         r.object(|r, k| match k {
             "business" => set(&mut b, read_hex(r)),
             "approvals" => set(&mut a, read_approvals(r)),
+            "guardian_sig" => set_opt(&mut g, r.opt(|r| r.base64())),
             k if k == field => set(&mut v, f(r)),
             _ => Ok(false),
         })?;
-        Ok((b.ok_or(())?, v.ok_or(())?, a.ok_or(())?))
+        Ok((b.ok_or(())?, v.ok_or(())?, a.ok_or(())?, g.flatten()))
     })
 }
 
 fn order_action(make: impl Fn(Id) -> MemberAction) {
     rt::assert_no_deposit("order action");
-    let (business, id, approvals) = signed("order_id", read_hex);
-    load().member_action(business, make(id), approvals);
+    let (business, id, approvals, _) = signed("order_id", read_hex);
+    load().member_action(business, make(id), approvals, None);
 }
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
@@ -946,8 +1084,8 @@ pub extern "C-unwind" fn new() {
     rt::assert_no_deposit("new");
     require(!rt::has(STATE_KEY), "The contract has already been initialized");
     let c = args(|r| {
-        let (mut network, mut rp, mut gov, mut operator, mut guardian, mut desks, mut intents, mut tokens) =
-            (None, None, None, None, None, None, None, None);
+        let (mut network, mut rp, mut gov, mut operator, mut guardian, mut desks, mut intents, mut tokens, mut cap) =
+            (None, None, None, None, None, None, None, None, None);
         r.object(|r, k| match k {
             "network_id" => set(&mut network, r.string()),
             "rp_id" => set(&mut rp, r.string()),
@@ -957,6 +1095,7 @@ pub extern "C-unwind" fn new() {
             "desks" => set(&mut desks, read_keys(r)),
             "intents" => set(&mut intents, r.account()),
             "tokens" => set(&mut tokens, read_vec(r, MAX_TOKENS, |r| r.account())),
+            "deposit_cap" => set(&mut cap, r.u128_str()),
             _ => Ok(false),
         })?;
         let (guardian, desks) = (guardian.ok_or(())?, desks.ok_or(())?);
@@ -971,6 +1110,7 @@ pub extern "C-unwind" fn new() {
             intents: intents.ok_or(())?,
             tokens: tokens.ok_or(())?,
             paused: false,
+            deposit_cap: cap.ok_or(())?.0,
         })
     });
     require(c.governance != rt::current_account(), "ERR_SELF_REFERENCE");
@@ -1015,9 +1155,8 @@ pub extern "C-unwind" fn ft_on_transfer() {
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub extern "C-unwind" fn approve_order() {
-    rt::assert_no_deposit("approve_order");
-    let (business, order, approvals) = signed("order", Order::read);
-    load().approve_order(business, order, approvals);
+    let (business, order, approvals, guardian) = signed("order", Order::read);
+    load().approve_order(business, order, approvals, guardian);
 }
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
@@ -1089,7 +1228,7 @@ pub extern "C-unwind" fn resume_order() {
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub extern "C-unwind" fn set_policy() {
     rt::assert_no_deposit("set_policy");
-    let (business, (members, threshold), approvals) = signed("policy", |r| {
+    let (business, (members, threshold), approvals, guardian) = signed("policy", |r| {
         let (mut members, mut threshold) = (None, None);
         r.object(|r, k| match k {
             "members" => set(&mut members, read_vec(r, MAX_MEMBERS, read_member)),
@@ -1098,32 +1237,62 @@ pub extern "C-unwind" fn set_policy() {
         })?;
         Ok((members.ok_or(())?, threshold.ok_or(())?))
     });
-    load().member_action(business, MemberAction::SetPolicy(members, threshold), approvals);
+    load().member_action(business, MemberAction::SetPolicy(members, threshold), approvals, guardian);
+}
+
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
+pub extern "C-unwind" fn set_limit() {
+    rt::assert_no_deposit("set_limit");
+    let (business, daily, approvals, guardian) = signed("daily_limit", |r| r.u128_str());
+    load().member_action(business, MemberAction::SetLimit(daily.0), approvals, guardian);
+}
+
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
+pub extern "C-unwind" fn unfreeze_business() {
+    rt::assert_no_deposit("unfreeze_business");
+    let (business, _, approvals, guardian) = signed("unfreeze", |r| r.bool());
+    load().member_action(business, MemberAction::Unfreeze, approvals, guardian);
+}
+
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
+pub extern "C-unwind" fn freeze_business() {
+    rt::assert_no_deposit("freeze_business");
+    let (business, (until_ns, guardian)) = business_and("freeze", |r| {
+        let (mut until, mut sig) = (None, None);
+        r.object(|r, k| match k {
+            "until_ns" => set(&mut until, r.u64_str()),
+            "guardian_sig" => set(&mut sig, r.base64()),
+            _ => Ok(false),
+        })?;
+        Ok((until.ok_or(())?.0, sig.ok_or(())?))
+    });
+    load().freeze_business(business, until_ns, guardian);
 }
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub extern "C-unwind" fn dispute_recovery() {
     rt::assert_no_deposit("dispute_recovery");
     let (business, approvals) = business_and("approvals", read_approvals);
-    load().member_action(business, MemberAction::DisputeRecovery, approvals);
+    load().member_action(business, MemberAction::DisputeRecovery, approvals, None);
 }
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub extern "C-unwind" fn begin_recovery() {
     rt::assert_no_deposit("begin_recovery");
-    let (business, old, new, guardian, desks) = args(|r| {
-        let (mut b, mut old, mut new, mut g, mut v) = (None, None, None, None, None);
+    let (business, old, new, expires_at_ns, guardian, desks) = args(|r| {
+        let (mut b, mut old, mut new, mut e, mut g, mut v) = (None, None, None, None, None, None);
         r.object(|r, k| match k {
             "business" => set(&mut b, read_hex(r)),
             "old_key" => set(&mut old, read_key(r)),
             "new_key" => set(&mut new, read_key(r)),
+            "expires_at_ns" => set(&mut e, r.u64_str()),
             "guardian_sig" => set(&mut g, r.base64()),
             "desks" => set(&mut v, QuorumProof::read(r)),
             _ => Ok(false),
         })?;
-        Ok((b.ok_or(())?, old.ok_or(())?, new.ok_or(())?, g.ok_or(())?, v.ok_or(())?))
+        Ok((b.ok_or(())?, old.ok_or(())?, new.ok_or(())?, e.ok_or(())?.0, g.ok_or(())?, v.ok_or(())?))
     });
-    load().begin_recovery(business, old, new, guardian, desks);
+    load().begin_recovery(business, old, new, expires_at_ns, guardian, desks);
 }
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
@@ -1188,6 +1357,12 @@ pub extern "C-unwind" fn add_token() {
 }
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
+pub extern "C-unwind" fn set_deposit_cap() {
+    let cap = one("deposit_cap", |r| r.u128_str());
+    govern("deposit_cap_changed", |c| c.deposit_cap = cap.0);
+}
+
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub extern "C-unwind" fn approve_code() {
     let hash = one("code_hash", read_hex);
     govern("code_change_authorized", |_| upgrade::approve(hash));
@@ -1219,11 +1394,20 @@ pub extern "C-unwind" fn get_business() {
             w.item().raw("{").key("key").str(&b64_encode(&m.key)).key("roles").uint(m.roles as u128).raw("}");
         }
         w.raw("]").key("threshold").uint(b.threshold as u128).key("policy_version").uint(b.policy_version as u128);
-        w.u128("nonce", b.nonce as u128).key("recovery_at_ns");
+        w.u128("nonce", b.nonce as u128).u128("action_nonce", b.action_nonce as u128).key("recovery_at_ns");
         match &b.recovery {
             Some(r) => w.quoted(r.at_ns as u128),
             None => w.null(),
         };
+        let mut limits = b.clone();
+        limits.apply_pending_limit();
+        limits.window.roll(SpendWindow::hour_of(rt::now()));
+        w.u128("daily_limit", limits.daily_limit).u128("approved_today", limits.window.spent()).key("pending_limit");
+        match limits.pending_limit {
+            Some((daily, at)) => w.raw("{").u128("daily_limit", daily).u128("effective_at_ns", at as u128).raw("}"),
+            None => w.null(),
+        };
+        w.u128("frozen_until_ns", b.frozen_until_ns as u128);
     })
     .as_bytes());
 }
@@ -1268,6 +1452,21 @@ pub extern "C-unwind" fn get_order() {
                 .raw("}"),
             None => w.null(),
         };
+    })
+    .as_bytes());
+}
+
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
+pub extern "C-unwind" fn get_config() {
+    let c = load();
+    rt::ret(object(|w| {
+        w.account("governance", &c.governance).key("operator");
+        match &c.operator {
+            Some(a) => w.str(a.as_str()),
+            None => w.null(),
+        };
+        w.pk("guardian", &c.guardian).key("desks_hash").str(&hex_encode(&c.desks));
+        w.u128("deposit_cap", c.deposit_cap).key("paused").bool(c.paused);
     })
     .as_bytes());
 }

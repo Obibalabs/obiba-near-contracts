@@ -66,6 +66,7 @@ fn config() -> Config {
         intents: id("intents.near"),
         tokens: vec![id(USDC)],
         paused: false,
+        deposit_cap: u128::MAX,
     }
 }
 
@@ -100,15 +101,22 @@ fn taps(who: &[u8], digest: &[u8; 32]) -> Vec<Assertion> {
 fn business(c: &Config, founder: u8, funds: u128) -> Id {
     at(T0);
     let b = c.register(pk(founder), [founder; 16]);
+    let mut open = load_business(&b);
+    open.daily_limit = u128::MAX;
+    save_business(&b, &open);
     if funds > 0 {
         assert_eq!(c.on_deposit(&id(USDC), funds, &format!("business:{}", hex_encode(&b))), 0);
     }
     b
 }
 
+fn guard(n: u8, digest: &[u8; 32]) -> Option<Base64VecU8> {
+    Some(Base64VecU8(ed(n).sign(digest).to_bytes().to_vec()))
+}
+
 fn act(c: &Config, b: &Id, who: &[u8], action: MemberAction) {
-    let digest = c.action_digest(b, load_business(b).nonce, &action);
-    c.member_action(*b, action, taps(who, &digest));
+    let digest = c.action_digest(b, load_business(b).action_nonce, &action);
+    c.member_action(*b, action, taps(who, &digest), guard(1, &digest));
 }
 
 fn two_person(c: &Config, b: &Id) {
@@ -169,7 +177,7 @@ fn order(b: &Id, n: u8) -> (Order, Vec<Line>) {
 
 fn approve(c: &Config, b: &Id, o: &Order, who: &[u8]) {
     let digest = c.order_digest(b, o);
-    c.approve_order(*b, o.clone(), taps(who, &digest));
+    c.approve_order(*b, o.clone(), taps(who, &digest), None);
 }
 
 fn sent() -> Vec<(String, String, String)> {
@@ -203,9 +211,9 @@ fn fails(expected: &str, f: impl FnOnce()) {
 }
 
 fn recovery(c: &Config, b: &Id, old: u8, new: u8, g: u8, v: u8) {
-    let d = c.recovery_digest(b, load_business(b).nonce, &pk(old), &pk(new), false);
+    let d = c.recovery_digest(b, load_business(b).nonce, &pk(old), &pk(new), Some(T0 + DAY_NS));
     let sig = |n: u8| Base64VecU8(ed(n).sign(&d).to_bytes().to_vec());
-    c.begin_recovery(*b, pk(old), pk(new), sig(g), panel([Some(v), Some(3)], &d));
+    c.begin_recovery(*b, pk(old), pk(new), T0 + DAY_NS, sig(g), panel([Some(v), Some(3)], &d));
 }
 
 #[test]
@@ -293,13 +301,13 @@ fn altered_orders_are_refused() {
     for change in changes {
         let mut x = o.clone();
         change(&mut x);
-        fails("ERR_BAD_PASSKEY_SIGNATURE", || c.approve_order(b, x, signed.clone()));
+        fails("ERR_BAD_PASSKEY_SIGNATURE", || c.approve_order(b, x, signed.clone(), None));
     }
     let mut other = c.clone();
     other.network_id = "testnet".into();
-    fails("ERR_BAD_PASSKEY_SIGNATURE", || other.approve_order(b, o.clone(), signed.clone()));
-    c.approve_order(b, o.clone(), signed.clone());
-    fails("ERR_ORDER_EXISTS", || c.approve_order(b, o, signed));
+    fails("ERR_BAD_PASSKEY_SIGNATURE", || other.approve_order(b, o.clone(), signed.clone(), None));
+    c.approve_order(b, o.clone(), signed.clone(), None);
+    fails("ERR_ORDER_EXISTS", || c.approve_order(b, o, signed, None));
 }
 
 #[test]
@@ -328,10 +336,10 @@ fn passkey_responses_from_the_wrong_place_are_refused() {
     for (i, a) in bad.into_iter().enumerate() {
         fails("ERR_BAD_PASSKEY_SIGNATURE", || {
             println!("case {i}");
-            c.approve_order(b, o.clone(), vec![a])
+            c.approve_order(b, o.clone(), vec![a], None)
         });
     }
-    c.approve_order(b, o, vec![assertion(10, &d, good, RP, 5, "webauthn.get")]);
+    c.approve_order(b, o, vec![assertion(10, &d, good, RP, 5, "webauthn.get")], None);
 }
 
 #[test]
@@ -374,7 +382,7 @@ fn one_business_can_never_reach_another() {
     let (o, lines) = order(&a, 1);
     fails("ERR_NOT_ALLOWED", || approve(&c, &z, &o, &[10]));
     let from_a = taps(&[10], &c.order_digest(&a, &o));
-    fails("ERR_NOT_ALLOWED", || c.approve_order(z, o.clone(), from_a));
+    fails("ERR_NOT_ALLOWED", || c.approve_order(z, o.clone(), from_a, None));
     approve(&c, &a, &o, &[10]);
     fails("ERR_INSUFFICIENT_BALANCE", || c.open_run(a, o.order_id));
     fails("ERR_UNKNOWN_ORDER", || c.open_run(z, o.order_id));
@@ -390,7 +398,7 @@ fn the_same_passkey_in_two_businesses_cannot_replay_an_approval() {
     let z = c.register(pk(10), [99; 16]);
     let (o, _) = order(&a, 1);
     let signed = taps(&[10], &c.order_digest(&a, &o));
-    fails("ERR_BAD_PASSKEY_SIGNATURE", || c.approve_order(z, o, signed));
+    fails("ERR_BAD_PASSKEY_SIGNATURE", || c.approve_order(z, o, signed, None));
 }
 
 #[test]
@@ -474,10 +482,10 @@ fn a_member_signature_cannot_be_replayed() {
     let (o, _) = schedule(&b);
     approve(&c, &b, &o, &[10]);
     let pause = MemberAction::PauseOrder(o.order_id);
-    let old = taps(&[10], &c.action_digest(&b, load_business(&b).nonce, &pause));
-    c.member_action(b, pause.clone(), old.clone());
+    let old = taps(&[10], &c.action_digest(&b, load_business(&b).action_nonce, &pause));
+    c.member_action(b, pause.clone(), old.clone(), None);
     act(&c, &b, &[10], MemberAction::ResumeOrder(o.order_id));
-    fails("ERR_BAD_PASSKEY_SIGNATURE", || c.member_action(b, pause, old));
+    fails("ERR_BAD_PASSKEY_SIGNATURE", || c.member_action(b, pause, old, None));
 }
 
 fn confidential(b: &Id, n: u8, account: &str) -> Order {
@@ -532,15 +540,18 @@ fn a_refused_or_partly_used_confidential_transfer_returns_the_rest() {
         let salt = used as u8 + matches!(reply, PromiseResult::Failed) as u8;
         at(T0);
         let b = c.register(pk(10), [salt; 16]);
+        act(&c, &b, &[10], MemberAction::SetLimit(600));
+        at(T0 + DAY_NS);
         let before = total();
         c.on_deposit(&id(USDC), 600, &format!("business:{}", hex_encode(&b)));
-        let o = confidential(&b, 1, &hex_encode(&[salt; 32]));
+        let mut o = confidential(&b, 1, &hex_encode(&[salt; 32]));
+        o.end_at_ns = T0 + 2 * DAY_NS;
         approve(&c, &b, &o, &[10]);
         c.open_run(b, o.order_id);
         let _ = c.fund_run(b, o.order_id);
-        result(T0, reply);
+        result(T0 + DAY_NS, reply);
         c.on_payout(Payout { business: b, order_id: o.order_id, run: 0, index: 0, amount: 600, route: Route::Intents });
-        at(T0 + RUN_WINDOW_NS);
+        at(T0 + DAY_NS + RUN_WINDOW_NS);
         c.close_run(b, o.order_id);
         assert_eq!((balance(&b), total() - before), (600 - used, 600 - used));
     }
@@ -601,7 +612,7 @@ fn a_second_recovery_can_be_stopped_by_another_member_or_the_desks() {
     recovery(&c, &b, 10, 50, 1, 2);
     act(&c, &b, &[11], MemberAction::DisputeRecovery);
     recovery(&c, &b, 10, 50, 1, 2);
-    let d = c.recovery_digest(&b, load_business(&b).nonce, &pk(10), &pk(50), true);
+    let d = c.recovery_digest(&b, load_business(&b).nonce, &pk(10), &pk(50), None);
     fails("ERR_BAD_PROOF", || c.desks_cancel(b, panel([Some(1), Some(3)], &d)));
     fails("ERR_BOTH_DESKS_REQUIRED", || c.desks_cancel(b, panel([Some(2), None], &d)));
     c.desks_cancel(b, panel([Some(2), Some(3)], &d));
@@ -659,11 +670,11 @@ fn finished_orders_can_be_removed_without_allowing_replay() {
     let b = business(&c, 10, 1000);
     let (o, _) = order(&b, 1);
     let signed = taps(&[10], &c.order_digest(&b, &o));
-    c.approve_order(b, o.clone(), signed.clone());
+    c.approve_order(b, o.clone(), signed.clone(), None);
     fails("ERR_ORDER_NOT_ENDED", || c.remove_order(b, o.order_id));
     at(o.end_at_ns);
     c.remove_order(b, o.order_id);
-    fails("ERR_EXPIRED", || c.approve_order(b, o, signed));
+    fails("ERR_EXPIRED", || c.approve_order(b, o, signed, None));
 }
 
 #[test]
@@ -731,4 +742,214 @@ fn random_activity_always_balances_for_every_business() {
         assert_eq!(total() + outside, deposited.iter().sum::<u128>());
     }
     assert!(outside > 0 && live.len() > 10);
+}
+
+#[test]
+fn an_outsider_pays_for_the_records_an_approval_stores() {
+    let c = config();
+    let b = business(&c, 10, 0);
+    let long = |n: u8| {
+        let mut o = confidential(&b, n, &"ab".repeat(32));
+        o.accounts = (0..36u8).map(|i| id(&hex_encode(&[[n; 16], [i; 16]].concat()))).collect();
+        o.max_runs = 36;
+        o.min_interval_ns = DAY_NS;
+        o
+    };
+    approve(&c, &b, &long(5), &[10]);
+    let before = near_sdk::env::storage_usage();
+    approve(&c, &b, &long(1), &[10]);
+    let bytes = near_sdk::env::storage_usage() - before;
+    assert!((5_000..9_000).contains(&bytes), "{bytes}");
+    let cost = bytes as u128 * STORAGE_BYTE_COST;
+    testing_env!(context("mallory.near", T0, cost - 1, ""));
+    fails("ERR_STORAGE_DEPOSIT", || approve(&c, &b, &long(2), &[10]));
+    testing_env!(context("mallory.near", T0, cost, ""));
+    approve(&c, &b, &long(3), &[10]);
+    let mut nobody = config();
+    nobody.operator = None;
+    at(T0);
+    fails("ERR_STORAGE_DEPOSIT", || approve(&nobody, &b, &long(4), &[10]));
+}
+
+#[test]
+fn a_stolen_phone_cannot_spoil_a_signed_recovery_with_other_actions() {
+    let c = config();
+    let b = business(&c, 10, 0);
+    let (o, _) = order(&b, 1);
+    approve(&c, &b, &o, &[10]);
+    let d = c.recovery_digest(&b, load_business(&b).nonce, &pk(10), &pk(50), Some(T0 + DAY_NS));
+    act(&c, &b, &[10], MemberAction::PauseOrder(o.order_id));
+    act(&c, &b, &[10], MemberAction::ResumeOrder(o.order_id));
+    let sig = || Base64VecU8(ed(1).sign(&d).to_bytes().to_vec());
+    c.begin_recovery(b, pk(10), pk(50), T0 + DAY_NS, sig(), panel([Some(2), Some(3)], &d));
+    act(&c, &b, &[10], MemberAction::DisputeRecovery);
+    fails("ERR_BAD_GUARDIAN_SIGNATURE", || c.begin_recovery(b, pk(10), pk(50), T0 + DAY_NS, sig(), panel([Some(2), Some(3)], &d)));
+}
+
+#[test]
+fn a_new_business_needs_the_guardian_for_every_payment_until_a_limit_is_agreed() {
+    let c = config();
+    at(T0);
+    let b = c.register(pk(10), [10; 16]);
+    let (o, _) = order(&b, 1);
+    let d = c.order_digest(&b, &o);
+    fails("ERR_GUARDIAN_REQUIRED", || c.approve_order(b, o.clone(), taps(&[10], &d), None));
+    fails("ERR_BAD_GUARDIAN_SIGNATURE", || c.approve_order(b, o.clone(), taps(&[10], &d), guard(2, &d)));
+    fails("ERR_NOT_ENOUGH_APPROVALS", || c.approve_order(b, o.clone(), vec![], guard(1, &d)));
+    c.approve_order(b, o, taps(&[10], &d), guard(1, &d));
+}
+
+#[test]
+fn small_orders_cannot_add_up_past_the_daily_limit() {
+    let c = config();
+    let b = business(&c, 10, 0);
+    act(&c, &b, &[10], MemberAction::SetLimit(1300));
+    for n in 1..=2 {
+        approve(&c, &b, &order(&b, n).0, &[10]);
+    }
+    fails("ERR_GUARDIAN_REQUIRED", || approve(&c, &b, &order(&b, 3).0, &[10]));
+    let (o, _) = order(&b, 4);
+    let d = c.order_digest(&b, &o);
+    c.approve_order(b, o, taps(&[10], &d), guard(1, &d));
+    at(T0 + DAY_NS);
+    let mut next = order(&b, 5).0;
+    next.end_at_ns = T0 + 2 * DAY_NS;
+    approve(&c, &b, &next, &[10]);
+}
+
+#[test]
+fn a_schedule_counts_every_run_against_the_limit() {
+    let c = config();
+    let b = business(&c, 10, 0);
+    let (o, _) = schedule(&b);
+    let all = o.total * o.max_runs as u128;
+    act(&c, &b, &[10], MemberAction::SetLimit(all - 1));
+    fails("ERR_GUARDIAN_REQUIRED", || approve(&c, &b, &o, &[10]));
+    let mut huge = o.clone();
+    huge.total = u128::MAX;
+    fails("ERR_ORDER", || approve(&c, &b, &huge, &[10]));
+}
+
+#[test]
+fn a_limit_drops_at_once_and_rises_only_with_the_guardian_after_a_day() {
+    let c = config();
+    let b = business(&c, 10, 0);
+    act(&c, &b, &[10], MemberAction::SetLimit(100));
+    assert_eq!(load_business(&b).daily_limit, 100);
+    let raise = MemberAction::SetLimit(600);
+    let d = c.action_digest(&b, load_business(&b).action_nonce, &raise);
+    fails("ERR_GUARDIAN_REQUIRED", || c.member_action(b, raise.clone(), taps(&[10], &d), None));
+    act(&c, &b, &[10], raise);
+    assert_eq!(load_business(&b).daily_limit, 100);
+    at(T0 + DAY_NS - 1);
+    let mut o = order(&b, 1).0;
+    o.end_at_ns = T0 + 2 * DAY_NS;
+    fails("ERR_GUARDIAN_REQUIRED", || approve(&c, &b, &o, &[10]));
+    at(T0 + DAY_NS);
+    approve(&c, &b, &o, &[10]);
+    assert_eq!(load_business(&b).daily_limit, 600);
+}
+
+#[test]
+fn members_cannot_change_without_the_guardian() {
+    let c = config();
+    let b = business(&c, 10, 0);
+    let a = MemberAction::SetPolicy(vec![Member { key: pk(66), roles: 3 }], 1);
+    let d = c.action_digest(&b, 0, &a);
+    fails("ERR_GUARDIAN_REQUIRED", || c.member_action(b, a, taps(&[10], &d), None));
+}
+
+#[test]
+fn a_frozen_business_pays_nothing_and_a_freeze_cannot_be_renewed_at_once() {
+    let c = config();
+    let b = business(&c, 10, 2000);
+    let (o, lines) = order(&b, 1);
+    approve(&c, &b, &o, &[10]);
+    c.open_run(b, o.order_id);
+    let until = T0 + MAX_FREEZE_NS;
+    let d = c.freeze_digest(&b, until);
+    let sig = |n: u8| guard(n, &d).unwrap();
+    fails("ERR_BAD_GUARDIAN_SIGNATURE", || c.freeze_business(b, until, sig(2)));
+    fails("ERR_FREEZE_WINDOW", || c.freeze_business(b, until + 1, sig(1)));
+    c.freeze_business(b, until, sig(1));
+    fails("ERR_FROZEN", || c.pay_lines(b, o.order_id, lines.clone()));
+    fails("ERR_FROZEN", || approve(&c, &b, &order(&b, 2).0, &[10]));
+    fails("ERR_FROZEN", || act(&c, &b, &[10], MemberAction::SetPolicy(vec![Member { key: pk(66), roles: 3 }], 1)));
+    let free = c.action_digest(&b, load_business(&b).action_nonce, &MemberAction::Unfreeze);
+    fails("ERR_GUARDIAN_REQUIRED", || c.member_action(b, MemberAction::Unfreeze, taps(&[10], &free), None));
+    act(&c, &b, &[10], MemberAction::Unfreeze);
+    fails("ERR_FREEZE_COOLDOWN", || c.freeze_business(b, until, sig(1)));
+    c.pay_lines(b, o.order_id, lines);
+    let other = business(&c, 11, 0);
+    fails("ERR_BAD_GUARDIAN_SIGNATURE", || c.freeze_business(other, until, sig(1)));
+}
+
+#[test]
+fn freezing_does_not_spoil_a_signed_recovery() {
+    let c = config();
+    let b = business(&c, 10, 0);
+    let d = c.recovery_digest(&b, 0, &pk(10), &pk(50), Some(T0 + DAY_NS));
+    let until = T0 + DAY_NS;
+    c.freeze_business(b, until, guard(1, &c.freeze_digest(&b, until)).unwrap());
+    c.begin_recovery(b, pk(10), pk(50), T0 + DAY_NS, guard(1, &d).unwrap(), panel([Some(2), Some(3)], &d));
+}
+
+#[test]
+fn an_old_recovery_approval_cannot_be_used() {
+    let c = config();
+    let b = business(&c, 10, 0);
+    let begin = |expires: u64, signed: u64| {
+        let d = c.recovery_digest(&b, 0, &pk(10), &pk(50), Some(signed));
+        c.begin_recovery(b, pk(10), pk(50), expires, guard(1, &d).unwrap(), panel([Some(2), Some(3)], &d));
+    };
+    let last = T0 + RECOVERY_APPROVAL_TTL_NS;
+    fails("ERR_EXPIRED", || begin(last + 1, last + 1));
+    fails("ERR_BAD_GUARDIAN_SIGNATURE", || begin(last, last - 1));
+    at(last);
+    fails("ERR_EXPIRED", || begin(last, last));
+    at(last - 1);
+    begin(last, last);
+}
+
+#[test]
+fn money_above_the_launch_cap_is_returned() {
+    let mut c = config();
+    c.deposit_cap = 1000;
+    let b = business(&c, 10, 900);
+    let msg = format!("business:{}", hex_encode(&b));
+    assert_eq!(c.on_deposit(&id(USDC), 101, &msg), 101);
+    assert_eq!(c.on_deposit(&id(USDC), u128::MAX, &msg), u128::MAX);
+    assert_eq!(c.on_deposit(&id(USDC), 100, &msg), 0);
+    assert_eq!((balance(&b), total()), (1000, 1000));
+}
+
+#[test]
+fn a_passkey_response_from_inside_another_site_is_refused() {
+    let c = config();
+    let b = business(&c, 10, 0);
+    let (o, _) = order(&b, 1);
+    let d = c.order_digest(&b, &o);
+    for (end, ok) in [(r#""crossOrigin":true}"#, false), (r#""crossOrigin":false,"topOrigin":"https://evil.example"}"#, false), (r#""other":1}"#, true)] {
+        let mut a = tap(10, &d);
+        let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(d);
+        a.client_data = format!(r#"{{"type":"webauthn.get","challenge":"{challenge}","origin":"https://{RP}",{end}"#).into_bytes();
+        let mut m = a.authenticator_data.clone();
+        m.extend_from_slice(&Sha256::digest(&a.client_data));
+        let signature: Signature = passkey(10).sign_prehash(&Sha256::digest(&m)).unwrap();
+        a.signature = signature.to_bytes().into();
+        assert_eq!(a.verify(RP, &d), ok, "{end}");
+    }
+}
+
+#[test]
+fn business_records_survive_storage() {
+    let c = config();
+    let b = business(&c, 10, 0);
+    let mut x = load_business(&b);
+    x.pending_limit = Some((7, T0));
+    x.window = SpendWindow { entries: vec![(5, 6), (7, u128::MAX)], hour: U64(9) };
+    x.frozen_until_ns = 1;
+    x.last_freeze_ns = 2;
+    assert_eq!(Business::decode(&x.encode()), Some(x));
+    assert_eq!(Config::decode(&c.encode()), Some(c));
 }

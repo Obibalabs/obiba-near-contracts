@@ -211,7 +211,8 @@
   "recovery": {
     "nonce": "8",
     "new_key": "Az734yusG1Gn3MusNCMeLwR1cO6mqviykufH400tPRf1",
-    "begin": "4345f09c1d3c8a854cf37ef1e1a727579c97c1a7828cc3488855f7b586083c53",
+    "expires_at_ns": "1800000000000000000",
+    "begin": "47c29edc9df67692a8e74dadf81952f1513dbc235a62294b1fe6ed0783af8aee",
     "cancel": "8729bc9e8df4cf4ecf0172046f68a4de6bac2e48bdb477e5e1c7925d8f54e0a6"
   },
   "guardian": {
@@ -313,6 +314,21 @@
           "type": "dispute_recovery"
         },
         "digest": "4754872da6abd27214da9ce4006f7b3f60cac531da9f196c2055a188ac453a25"
+      },
+      {
+        "nonce": "9",
+        "action": {
+          "type": "set_limit",
+          "daily_limit": "2500000000"
+        },
+        "digest": "2978b0e9809efc2b39c5b04fbc56d19399427b5e2226f7bbd53113ff6e667f07"
+      },
+      {
+        "nonce": "9",
+        "action": {
+          "type": "unfreeze"
+        },
+        "digest": "59762022b89e4efdb2c4aa93469bd4158f1c4204f40da7935e9d33ac6c4c73f0"
       }
     ],
     "recovery": {
@@ -322,14 +338,20 @@
         {
           "nonce": "9",
           "cancel": false,
-          "digest": "d2542a6efedbce36251d90fc4d0bffce4108d4769bb4e89de1e8e1e36c0921aa"
+          "expires_at_ns": "1800000000000000000",
+          "digest": "b65bd003b71eada7450d4cc59fd2dd50dfca3c521e8cf6a448a560e700a9963c"
         },
         {
           "nonce": "9",
           "cancel": true,
-          "digest": "6deaf4d74738eb038e61aea4a8486e1da14bda87cef90d98bd4979cff74702e7"
+          "expires_at_ns": null,
+          "digest": "467f3ced7048208a54fa151a8335a99b39334c25e185227cd806cc0087a59bf8"
         }
       ]
+    },
+    "freeze": {
+      "until_ns": "1800000000000000000",
+      "digest": "4833ad6d908027939bec50308e2d096d947f3b3d48420d5e5931dfdb9c688e0f"
     },
     "lists": [
       {

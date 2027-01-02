@@ -57,16 +57,19 @@ impl Assertion {
     }
 
     fn client_data_matches(&self, rp_id: &str, challenge: &[u8; 32]) -> R<bool> {
-        let (mut kind, mut given, mut origin) = (None, None, None);
+        let (mut kind, mut given, mut origin, mut framed) = (None, None, None, None);
         let mut r = Reader::new(&self.client_data);
         r.object(|r, k| match k {
             "type" => set(&mut kind, r.string()),
             "challenge" => set(&mut given, r.string()),
             "origin" => set(&mut origin, r.string()),
+            "crossOrigin" => set(&mut framed, r.bool()),
+            "topOrigin" => Err(()),
             _ => Ok(false),
         })?;
         r.end()?;
         Ok(kind.as_deref() == Some("webauthn.get")
+            && framed != Some(true)
             && given.is_some_and(|g| g == base64url(challenge))
             && origin.as_deref().and_then(|o| o.strip_prefix("https://")) == Some(rp_id))
     }

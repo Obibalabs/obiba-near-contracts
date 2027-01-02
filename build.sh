@@ -5,6 +5,8 @@ RUSTC_VERSION=1.96.0
 WASM_OPT_VERSION=133
 rustc --version | grep -q "^rustc $RUSTC_VERSION " || { echo "build.sh: need rustc $RUSTC_VERSION for reproducible hashes, found $(rustc --version)" >&2; exit 1; }
 wasm-opt --version | grep -q "version $WASM_OPT_VERSION\b" || { echo "build.sh: need wasm-opt $WASM_OPT_VERSION for reproducible hashes, found $(wasm-opt --version)" >&2; exit 1; }
+export RUSTC_BOOTSTRAP=1
+export RUSTFLAGS="-Zlocation-detail=none -Zfmt-debug=none"
 for crate in "${@:-obiba-account obiba-pay obiba-treasury obiba-governance}"; do
   for c in $crate; do
     name=$(echo "$c" | tr - _)

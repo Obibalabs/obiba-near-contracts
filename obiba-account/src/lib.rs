@@ -26,6 +26,7 @@ pub const MAX_OP_TTL_NS: u64 = HOUR_NS;
 pub const RAISE_DELAY_NS: u64 = DAY_NS;
 pub const RECOVERY_DELAY_NS: u64 = 12 * HOUR_NS;
 pub const REPEAT_RECOVERY_DELAY_NS: u64 = 7 * DAY_NS;
+pub const RECOVERY_APPROVAL_TTL_NS: u64 = 2 * DAY_NS;
 pub const REPEAT_WINDOW_NS: u64 = 30 * DAY_NS;
 pub const MAX_FREEZE_NS: u64 = 3 * DAY_NS;
 pub const FREEZE_COOLDOWN_NS: u64 = 7 * DAY_NS;
@@ -121,6 +122,7 @@ pub struct ObibaAccount {
     pub desks: [u8; 32],
     pub recovery_key: Option<[u8; 32]>,
     pub nonce: u64,
+    pub change_nonce: u64,
     pub passkeys: Vec<PasskeyKey>,
     pub limits: Limits,
     pub pending_limits: Option<(Limits, u64)>,
@@ -304,6 +306,12 @@ pub fn passkey_payload(nonce: u64, key: &PasskeyKey) -> Vec<u8> {
     w.0
 }
 
+pub fn recovery_payload(nonce: u64, key: &PasskeyKey, expires_at_ns: u64) -> Vec<u8> {
+    let mut w = BorshWriter::new();
+    w.u64(nonce).raw(key).u64(expires_at_ns);
+    w.0
+}
+
 pub fn time_payload(nonce: u64, until_ns: u64) -> Vec<u8> {
     let mut w = BorshWriter::new();
     w.u64(nonce).u64(until_ns);
@@ -392,6 +400,7 @@ impl ObibaAccount {
         let mut invoice_hash = None;
         let msg = match (op.kind, &invoice) {
             (OpKind::Transfer, None) => {
+                require(op.receiver != self.intents && op.receiver != self.pay_contract, "ERR_RECEIVER");
                 if let Some(m) = &op.memo {
                     memo.push(':');
                     memo.push_str(m);
@@ -485,10 +494,10 @@ impl ObibaAccount {
     }
 
     pub fn change(&mut self, change: Change, approval: Assertion, proofs: Proofs) {
-        let digest = self.digest(Purpose::Change, &change_payload(self.nonce, &change));
+        let digest = self.digest(Purpose::Change, &change_payload(self.change_nonce, &change));
         self.customer(&digest, &approval);
         let roles = self.proofs(&digest, &proofs);
-        self.nonce += 1;
+        self.change_nonce += 1;
         let t = rt::now();
         let guarded = |ok: bool| require(ok, "ERR_GUARDIAN_REQUIRED");
         let event = match change {
@@ -584,7 +593,7 @@ impl ObibaAccount {
             }
         };
         emit(event, &object(|w| {
-            w.u128("nonce", self.nonce as u128 - 1);
+            w.u128("nonce", self.change_nonce as u128 - 1);
         }));
     }
 
@@ -608,7 +617,6 @@ impl ObibaAccount {
         require(self.last_freeze_ns == 0 || t >= self.last_freeze_ns + FREEZE_COOLDOWN_NS, "ERR_FREEZE_COOLDOWN");
         let digest = self.digest(Purpose::Freeze, &time_payload(self.nonce, until_ns));
         require(self.proofs(&digest, &proofs) != 0, "ERR_GUARDIAN_REQUIRED");
-        self.nonce += 1;
         self.frozen_until_ns = until_ns;
         self.last_freeze_ns = t;
         emit("frozen", &object(|w| {
@@ -616,12 +624,13 @@ impl ObibaAccount {
         }));
     }
 
-    pub fn begin_recovery(&mut self, new_key: PasskeyKey, proofs: Proofs) {
+    pub fn begin_recovery(&mut self, new_key: PasskeyKey, expires_at_ns: u64, proofs: Proofs) {
+        let t = rt::now();
         require(self.recovery.is_none(), "ERR_RECOVERY_ACTIVE");
-        let digest = self.digest(Purpose::BeginRecovery, &passkey_payload(self.nonce, &new_key));
+        require(expires_at_ns > t && expires_at_ns <= t + RECOVERY_APPROVAL_TTL_NS, "ERR_EXPIRED");
+        let digest = self.digest(Purpose::BeginRecovery, &recovery_payload(self.nonce, &new_key, expires_at_ns));
         require(self.proofs(&digest, &proofs).count_ones() >= 2, "ERR_TWO_PROOFS_REQUIRED");
         self.nonce += 1;
-        let t = rt::now();
         let repeat = self.last_dispute_ns != 0 && t < self.last_dispute_ns + REPEAT_WINDOW_NS;
         let at_ns = t + if repeat { REPEAT_RECOVERY_DELAY_NS } else { RECOVERY_DELAY_NS };
         self.recovery = Some(Recovery { new_key, at_ns, repeat });
@@ -699,7 +708,7 @@ impl ObibaAccount {
         w.short(self.pay_contract.as_str()).short(self.intents.as_str()).short(self.governance.as_str());
         w.short(&self.network_id).short(&self.rp_id).raw(&self.guardian).raw(&self.desks);
         write_opt_key(&mut w, &self.recovery_key);
-        w.var(self.nonce as u128).u8(self.passkeys.len() as u8);
+        w.var(self.nonce as u128).var(self.change_nonce as u128).u8(self.passkeys.len() as u8);
         for k in &self.passkeys {
             w.raw(k);
         }
@@ -743,6 +752,7 @@ impl ObibaAccount {
             desks: r.array(),
             recovery_key: r.opt(|r| r.array()),
             nonce: r.var64(),
+            change_nonce: r.var64(),
             passkeys: r.list(|r| r.array()),
             limits: read_limits(&mut r),
             pending_limits: r.opt(|r| (read_limits(r), r.u64())),
@@ -788,7 +798,7 @@ impl ObibaAccount {
                 Some(k) => w.str(&ed(k)),
                 None => w.null(),
             };
-            w.u128("nonce", self.nonce as u128).key("passkeys").raw("[");
+            w.u128("nonce", self.nonce as u128).u128("change_nonce", self.change_nonce as u128).key("passkeys").raw("[");
             for p in &self.passkeys {
                 w.item().str(&b64_encode(p));
             }
@@ -876,6 +886,7 @@ pub extern "C-unwind" fn new() {
             desks: set_hash(&desks),
             recovery_key: None,
             nonce: 0,
+            change_nonce: 0,
             passkeys: alloc::vec![passkey.ok_or(())?],
             limits: Limits { daily: daily.ok_or(())?.0, max_op: None },
             pending_limits: None,
@@ -950,8 +961,17 @@ pub extern "C-unwind" fn freeze() {
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub extern "C-unwind" fn begin_recovery() {
-    let s = signed("new_key", read_key);
-    mutate(|c| c.begin_recovery(need(s.value), s.proofs));
+    let s = signed("recovery", |r| {
+        let (mut key, mut expires) = (None, None);
+        r.object(|r, k| match k {
+            "new_key" => set(&mut key, read_key(r)),
+            "expires_at_ns" => set(&mut expires, r.u64_str()),
+            _ => Ok(false),
+        })?;
+        Ok((key.ok_or(())?, expires.ok_or(())?.0))
+    });
+    let (key, expires_at_ns) = need(s.value);
+    mutate(|c| c.begin_recovery(key, expires_at_ns, s.proofs));
 }
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
